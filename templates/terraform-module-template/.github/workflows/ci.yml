@@ -5,7 +5,7 @@
 # examples/ and modules/; tflint; terraform test (mocked providers) in the root
 # and in every module that has a tests/ folder. Keep the job name: the org's
 # branch rules require a check called build-and-test.
-# security-scan: Checkov, report-only until its findings are triaged.
+# Security scanning (CodeQL, Trivy, dependency review) is in security.yml.
 #
 # The token is read-only. Actions are pinned to full commit SHAs, as the org
 # requires, and Dependabot proposes updates.
@@ -78,22 +78,3 @@ jobs:
             echo "::endgroup::"
           done
           $found || echo "No tests/ folder: nothing to run."
-
-  security-scan:
-    name: security-scan
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-
-      # Report-only for now: drop --soft-fail once the findings are triaged.
-      - name: checkov
-        run: |
-          python -m pip install --quiet "checkov==3.4.5"
-          checkov --directory . --framework terraform --compact --quiet --soft-fail

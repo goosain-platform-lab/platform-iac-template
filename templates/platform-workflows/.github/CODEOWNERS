@@ -1,0 +1,6 @@
+# The approved deployment pipelines. Azure trusts these workflows, and only
+# these, to deploy, so every change needs a platform owner's approval: GitHub
+# asks the code owners to review every pull request, and this repository is
+# tier-1. The team needs write access to count: platform.auto.tfvars gives it
+# maintain here, and every other team read only.
+*       @{{ORGANIZATION}}/{{PLATFORM_OWNERS_TEAM}}

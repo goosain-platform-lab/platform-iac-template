@@ -29,23 +29,27 @@
 | Prod org | `<owner>-<purpose>` | `acme-platform-lab` | n/a |
 | Non-prod org | prod name + `-<environment>` | `acme-platform-lab-sandbox` | n/a |
 | Environment | short, lower-case | `sandbox`, `prod` | workflows (`environments/<name>.tfvars` must exist) |
+| Deployment environment (GitHub Environment in an app repository) | short, lower-case | `nonprod`, `training`, `prod` | `var.deployment_environments` validation |
+| Approved pipeline | `deploy-<target>.yml`, in `platform-workflows` | `deploy-azure-web-app.yml` | `deployment_identity` validation; the `platform-workflows` CI |
+| Private runner group / runner | `private-deploy-runners` / `private-deploy-<image>` | `private-deploy-ubuntu` | `var.deployment_runners` validation |
 | Repository | `<product>-<component>` | `demo-api`, `demo-web` | `var.repositories` validation |
 | Team | role, plural, kebab-case | `lead-developers` | `var.teams` validation |
 | Ruleset | what it protects | `default-branch-protection` | module (one name for all repos) |
 | Custom property | what it describes, kebab-case | `data-classification` | `var.custom_properties` validation |
 | Property value | kebab-case, from the property's list | `confidential` | `var.custom_properties` validation |
 | Tier | `tier-<n>`, 1 most critical; `experimental` unprotected | `tier-2` | `tier_policies` must match the tiers |
-| Required check | the job name, kebab-case | `build-and-test` | template CI and `tier_policies` |
+| Required check | the job name, kebab-case | `build-and-test`, `dependency-review` | template CI, `tier_policies` and `security_gate` |
+| Code scanning category | `/language:<language>`, or `<tool>-<target>` | `/language:actions`, `trivy-config` | the security workflow |
 | Template repository | what it seeds | `repository-template`, `terraform-module-template` | `var.repositories` validation |
 | Template publish branch | `publish-templates-<yyyyMMdd-HHmmss>` | `publish-templates-20261114-093000` | `Publish-Templates.ps1` |
 | HCP workspace | `github-platform-<environment>` | `github-platform-sandbox` | composite action (one place) |
 | GitHub App | `<owner>-platform-<role>` (globally unique) | `acme-platform-reader` | setup guide |
-| Workflow file | `terraform-<verb>.yml` for Terraform runs, `platform-<noun>.yml` for checks on the platform | `terraform-drift.yml`, `platform-health.yml` | convention |
+| Workflow file | `terraform-<verb>.yml` for Terraform runs, `platform-<noun>.yml` for checks on the platform, `security.yml` for scanning | `terraform-drift.yml`, `platform-health.yml` | convention |
 | Job / status check | `<verb> (<environment>)` | `plan (prod)` | required checks in the ruleset |
 | Composite action | `<tool>-<purpose>` | `terraform-setup` | convention |
 | Issue label | lower-case kebab-case, what it reports | `drift`, `platform-health` | the workflow that owns it |
 | Terraform identifier | snake_case, singletons `this` | `github_team.this["readers"]` | tflint |
-| Secret / variable | `<SYSTEM>_<WHAT>` | `GH_APP_WRITER_PRIVATE_KEY`, `CI_DEPENDENCY_REVIEW` (org variable read by the template CI) | convention |
+| Secret / variable | `<SYSTEM>_<WHAT>` | `GH_APP_WRITER_PRIVATE_KEY`, `AZURE_CLIENT_ID` (a deploy identity's ID: a variable, never a secret) | convention |
 | Template placeholder | `{{UPPER_SNAKE_CASE}}` | `{{CODE_OWNERS_TEAM}}` | `Publish-Templates.ps1` refuses unfilled ones |
 | Terraform file | one GitHub concept, in full | `organization.tf` | convention |
 | Topic | lower-case kebab-case, 50 chars max | `api` | `var.repositories` validation |

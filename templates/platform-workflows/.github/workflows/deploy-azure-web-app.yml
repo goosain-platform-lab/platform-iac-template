@@ -1,0 +1,183 @@
+# The approved deployment pipeline for an Azure App Service. Azure trusts this
+# workflow and nothing else: each app's deploy identity has one federated
+# credential per environment, pinned to an OIDC subject that names the app
+# repository, its Environment and this file on main:
+#
+#   repo:<org>/<app>:environment:<env>:job_workflow_ref:<org>/platform-workflows/.github/workflows/deploy-azure-web-app.yml@refs/heads/main
+#
+# A copy of this file anywhere else, this file on another branch, a laptop or
+# another CI system gets a token Azure refuses. There is no secret to pass in.
+#
+# What every caller gets, and can't switch off:
+#   security-gate  the run is on main, the commit has been scanned, and main
+#                  has no open high or critical code scanning alert
+#   deploy         from the caller's Environment (it accepts main only), with
+#                  OIDC, on the private runners: backends have public network
+#                  access switched off, so GitHub's shared runners can't reach
+#                  them, and the private runner group accepts this workflow only
+#
+# Call it from the app repository on a push to main, after the build uploads
+# its package as an artifact. The repository's security workflow runs on the
+# same push; the gate waits for its results on this commit. See README.md.
+name: deploy-azure-web-app
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: The GitHub Environment to deploy to. Must be one the platform creates (it accepts main only).
+        type: string
+        required: true
+      artifact:
+        description: Name of the artifact, uploaded earlier in the same run, that holds the package.
+        type: string
+        required: true
+      package:
+        description: Path of the package inside the artifact, a folder or a .zip.
+        type: string
+        default: "."
+      app-name-variable:
+        description: The Environment variable holding the App Service's name (the workload's Terraform sets it), e.g. API_APP_NAME or WEB_APP_NAME.
+        type: string
+        default: API_APP_NAME
+      scanners:
+        description: Code scanning tools that must have analysed the commit, space-separated. CodeQL is always required.
+        type: string
+        default: CodeQL
+
+permissions: {}
+
+concurrency:
+  group: deploy-${{ github.repository }}-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  security-gate:
+    name: security-gate
+    runs-on:
+      group: "{{DEPLOY_RUNNER_GROUP}}"
+    timeout-minutes: 15
+    permissions:
+      security-events: read # code scanning analyses and alerts
+    steps:
+      - name: Only main, only the platform's environments
+        env:
+          REF: ${{ github.ref }}
+          OWNER: ${{ github.repository_owner }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          ALLOWED_ENVIRONMENTS: "{{DEPLOY_ENVIRONMENTS}}"
+          APP_NAME_VARIABLE: ${{ inputs.app-name-variable }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          [[ "$OWNER" == "{{ORGANIZATION}}" ]] || fail "Only repositories in {{ORGANIZATION}} deploy with this pipeline."
+          [[ "$REF" == "refs/heads/main" ]] || fail "Deployments run from main only, and this run is on $REF."
+          # An Environment GitHub doesn't know yet would be created on the spot,
+          # without the platform's rules, so refuse it before the deploy job.
+          [[ " $ALLOWED_ENVIRONMENTS " == *" $ENVIRONMENT "* ]] || fail "'$ENVIRONMENT' is not a platform environment ($ALLOWED_ENVIRONMENTS)."
+          [[ "$APP_NAME_VARIABLE" =~ ^[A-Z][A-Z0-9_]*_APP_NAME$ ]] || fail "app-name-variable must name an Environment variable such as API_APP_NAME."
+          echo "Deploying main to $ENVIRONMENT."
+
+      - name: The commit was scanned, and main has no open high or critical alert
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          SCANNERS: ${{ inputs.scanners }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const ref = 'refs/heads/main';
+            const sha = context.sha;
+            const short = sha.slice(0, 7);
+            const tools = [...new Set(['CodeQL', ...process.env.SCANNERS.split(/[\s,]+/).filter(Boolean)])];
+            const deadline = Date.now() + 10 * 60 * 1000;
+
+            // 1. Every required scanner has analysed this exact commit. The
+            //    security workflow runs on the same push, so wait for it.
+            async function analysed() {
+              try {
+                const { data } = await github.rest.codeScanning.listRecentAnalyses({ owner, repo, ref, per_page: 100 });
+                return new Set(data.filter((a) => a.commit_sha === sha && !a.error).map((a) => a.tool.name));
+              } catch (error) {
+                if (error.status === 404) return new Set(); // code scanning has no results yet
+                throw error;
+              }
+            }
+            for (;;) {
+              const done = await analysed();
+              const missing = tools.filter((tool) => !done.has(tool));
+              if (missing.length === 0) break;
+              if (Date.now() > deadline) {
+                core.setFailed(`No ${missing.join(', ')} analysis of ${short} on main after 10 minutes. An unscanned commit can't deploy: check the repository's security workflow.`);
+                return;
+              }
+              core.info(`Waiting for ${missing.join(', ')} to analyse ${short}...`);
+              await new Promise((resolve) => setTimeout(resolve, 30000));
+            }
+
+            // 2. Nothing high or critical is open on main. A finding accepted
+            //    as a risk is dismissed in code scanning, with its reason,
+            //    and stops blocking; everything else is fixed first.
+            const alerts = await github.paginate(github.rest.codeScanning.listAlertsForRepo, { owner, repo, ref, state: 'open', per_page: 100 });
+            const blocking = alerts.filter((alert) => ['critical', 'high'].includes(alert.rule && alert.rule.security_severity_level));
+            if (blocking.length > 0) {
+              const lines = blocking.slice(0, 20).map((alert) => {
+                const path = alert.most_recent_instance && alert.most_recent_instance.location ? alert.most_recent_instance.location.path : 'unknown file';
+                return `- ${alert.rule.security_severity_level}: ${alert.rule.id} in ${path} (${alert.tool.name}) ${alert.html_url}`;
+              });
+              await core.summary.addRaw(`### Deployment blocked: ${blocking.length} open high or critical alert(s) on main\n\n${lines.join('\n')}\n`).write();
+              core.setFailed(`${blocking.length} open high or critical code scanning alert(s) on main. Fix them, or dismiss an accepted risk with its reason, then deploy again.`);
+              return;
+            }
+            core.info(`${short} analysed by ${tools.join(', ')}; no open high or critical alerts on main.`);
+
+  deploy:
+    name: deploy (${{ inputs.environment }})
+    needs: security-gate
+    runs-on:
+      group: "{{DEPLOY_RUNNER_GROUP}}"
+    timeout-minutes: 30
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      id-token: write # the OIDC token Azure exchanges for an access token
+    steps:
+      # The Environment holds the deploy identity as variables. They are not
+      # secrets: without this workflow's OIDC token they open nothing.
+      - name: The Environment names the deploy identity and the app
+        id: target
+        env:
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          APP_NAME: ${{ vars[inputs.app-name-variable] }}
+          APP_NAME_VARIABLE: ${{ inputs.app-name-variable }}
+          ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+          for name in AZURE_CLIENT_ID AZURE_TENANT_ID AZURE_SUBSCRIPTION_ID; do
+            [[ -n "${!name}" ]] || { echo "::error::The $ENVIRONMENT Environment has no $name variable. The workload's Terraform sets it (terraform-azurerm-web-app, deployment_variables)."; exit 1; }
+          done
+          [[ -n "$APP_NAME" ]] || { echo "::error::The $ENVIRONMENT Environment has no $APP_NAME_VARIABLE variable."; exit 1; }
+          echo "app-name=$APP_NAME" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.artifact }}
+          path: package
+
+      - name: Sign in to Azure with OIDC
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy
+        uses: azure/webapps-deploy@02a81bead70021f5284939794bcec79c271ab383 # v3.0.8
+        with:
+          app-name: ${{ steps.target.outputs.app-name }}
+          package: package/${{ inputs.package }}
+
+      - name: Sign out
+        if: always()
+        run: az logout || echo "Already signed out."

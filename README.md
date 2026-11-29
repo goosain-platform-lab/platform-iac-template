@@ -41,7 +41,9 @@ flowchart LR
 | Classification | The custom property schema, and every repository's values | `custom_properties.tf` |
 | Repositories | Settings, a ruleset built from the repository's tier, secret scanning, Dependabot, team access, creation from the template | `modules/repository/`, `locals.tf` |
 | Templates | The repository templates (applications, and Terraform code-owned by the platform owners), and the org's default security policy, contributing guide and issue forms | `templates/`, published by `scripts/Publish-Templates.ps1` |
-| Health | Two-factor authentication, member privileges, the Apps' permissions, this repository's own protections, failed runs | `.github/workflows/platform-health.yml` |
+| Deployments | The security gate (code scanning and dependency review in every tier), Environments that deploy from `main` only, the OIDC subject that names the approved pipeline, private runners | `platform.auto.tfvars` (deployment section), `deployments.tf`, `modules/repository/` |
+| Approved pipelines | The only workflows Azure trusts to deploy: security gate, main only, OIDC, private runners | `templates/platform-workflows/`, published to `platform-workflows` |
+| Health | Two-factor authentication, member privileges, the Apps' permissions, this repository's own protections, failed runs, environments and stored deployment credentials across every repository | `.github/workflows/platform-health.yml` |
 
 Deliberately manual: team membership, org owners, billing and Copilot seats, and
 the few settings GitHub's API can't set, which the health check verifies every
@@ -58,11 +60,25 @@ more than its tier, never for less.
 | Stale approvals dismissed, conversations resolved | Yes | Yes | | |
 | Linear history | Yes | | | |
 | Required check `build-and-test` | Yes | Yes | | |
+| Security gate: code scanning (no new high or critical) and `dependency-review` | Yes | Yes | Yes | |
 | Signed commits | Off, waits on a signing-key policy | | | |
 
 All tiers allow squash merges only, block force-pushes and deletion, and let only
-org owners bypass, through a pull request. The tiers live in `tier_policies` in
+org owners bypass, through a pull request. The security gate applies to every
+protected tier once `security_gate.enabled` is on. The tiers live in `tier_policies` in
 `platform.auto.tfvars`; the tests refuse a tier weaker than the one below it.
+
+## Deployment security posture
+
+What may reach an environment, and how ([ADR 0007](docs/adr/0007-deployment-security-posture.md)):
+
+| Control | Status in this lab |
+|---|---|
+| **Security gate:** nothing with a new high or critical finding merges (CodeQL, Trivy for Terraform, dependency review), and nothing with an open one deploys | Built and tested; **switched on once every repository reports code scanning on `main`** |
+| **Deploy from `main` only**, in every environment: `nonprod`, `training`, `prod` | On: every Environment Terraform creates accepts `main` only, with no admin bypass |
+| **OIDC only, approved pipelines only:** the OIDC subject names the reusable workflow, so Azure trusts `platform-workflows` on `main` and nothing else | On: org template set, deploying repositories opt in |
+| **Private runners only:** VNet-injected GitHub-hosted runners that only the approved pipelines can use | Built and tested; **off** (GitHub Free has no Azure private networking) |
+| **Key Vault, last:** app settings and secrets as Key Vault references | Repository by repository; `terraform-azurerm-web-app` already does it |
 
 ## Repository layout
 
@@ -74,9 +90,10 @@ org owners bypass, through a pull request. The tiers live in `tier_policies` in
 | `modules/repository/` | One module builds every repository the same way. |
 | `tests/` | Policy tests and guardrails, run against a mocked provider (no credentials needed). |
 | `templates/` | The files published to `repository-template`, `terraform-module-template` and the org's `.github` repository. |
-| `.github/workflows/` | `terraform-plan`, `terraform-apply`, `terraform-drift`, `platform-health`. |
+| `.github/workflows/` | `terraform-plan`, `terraform-apply`, `terraform-drift`, `platform-health`, and `security` (this repository's own scanning). |
 | `.github/actions/terraform-setup/` | Shared job setup: environment to org, App token, Terraform, init. |
-| `scripts/` | Bootstrap and template publishing (PowerShell), the health check and its tests, the CI allow-list check. |
+| `deployments.tf` | The org's OIDC subject template and the private deployment runners. |
+| `scripts/` | Bootstrap and template publishing (PowerShell), the health check and its tests, the CI allow-list and deploy-policy checks. |
 | `docs/` | Setup guide, naming conventions, controls, templates, health check, and the [decision records](docs/adr). |
 
 ## Everyday tasks
@@ -98,6 +115,11 @@ org owners bypass, through a pull request. The tiers live in `tier_policies` in
   then with `-Apply`, sandbox first. See [docs/templates.md](docs/templates.md).
 - **Check for drift now:** Actions > terraform-drift > Run workflow. An issue
   labelled `drift` opens if GitHub differs from the code, and closes once it matches.
+- **Let a repository deploy:** add `environments = ["nonprod", "training", "prod"]`
+  to its entry (the gate must be on). Its Environments accept `main` only, and
+  `terraform output deployments` gives the OIDC subject for each federated
+  credential. It deploys by calling `platform-workflows`; see
+  [setup](docs/setup.md#a-repository-that-deploys).
 - **Check the platform's health now:** Actions > platform-health > Run workflow.
   See [docs/health.md](docs/health.md).
 - **Undo drift:** Actions > terraform-apply > Run workflow. If the change was

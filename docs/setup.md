@@ -68,13 +68,17 @@ New GitHub App**.
 | Name (unique across GitHub) | `<owner>-platform-reader` | `<owner>-platform-writer` |
 | Homepage URL | the repository URL | the repository URL |
 | Webhook > Active | unticked | unticked |
+| Repository > Actions | Read-only, to read Environments and each repository's OIDC subject template | Read and write, to set each deploying repository's OIDC subject template |
 | Repository > Administration | Read-only | Read and write |
 | Repository > Contents | No access | Read-only, to create repositories from the template |
 | Repository > Custom properties | No access | Read and write, to set each repository's values |
+| Repository > Environments | Read-only, for the health check to list environment secret names | No access |
 | Repository > Metadata | Read-only | Read-only |
+| Repository > Secrets | Read-only, for the health check to list secret names (never values) | No access |
 | Organization > Administration | Read-only | Read and write |
 | Organization > Custom properties | Read-only | Admin, to define the properties |
 | Organization > Members | Read-only | Read and write |
+| Organization > Secrets | Read-only, for the health check to list org secret names | No access |
 | Where can it be installed? | Any account | Any account |
 
 Keep the names in this pattern: the health check works out the writer's name
@@ -210,6 +214,88 @@ check, do these **before merging** the pull request that brings them:
 4. Do step 8's new settings, publish the templates (step 8b), and run
    **platform-health** once.
 
+## Deployment security posture
+
+What it is and why: [ADR 0007](adr/0007-deployment-security-posture.md) and
+[controls](controls.md#deployments). Upgrading a lab set up before it, in this
+order. Each step is safe on its own; the gate is switched on last, once every
+repository can satisfy it.
+
+1. **Give both Apps the new permissions** from the table in step 4: Actions,
+   Environments and Secrets for the reader (Read-only, plus Organization >
+   Secrets); Actions (Read and write) for the writer. **Accept the update in
+   both orgs** (Settings > GitHub Apps > each App > Review request). Until
+   then the health check reports them missing, and the first repository that
+   deploys can't be planned (its Environments and OIDC template need them).
+2. **Merge the pull request** and approve prod. Each environment gains the
+   `platform-workflows` repository (tier-1, platform owners only), its team
+   grants and property values, and the org's OIDC subject template. The
+   security gate and private runners stay off: no existing ruleset changes.
+3. **Publish the templates**, sandbox first (step 8b): the security workflow
+   in `repository-template` and `terraform-module-template`, and the approved
+   pipeline in `platform-workflows`.
+4. **Add the security workflow to every existing repository.** Templates only
+   seed new repositories, so each existing one gets `.github/workflows/security.yml`
+   by pull request (the Terraform repositories use the
+   `terraform-module-template` copy). Merge them, and check that each one's
+   **Security > Code scanning** shows CodeQL (and Trivy) results for `main`.
+5. **Switch on the gate**, in one pull request:
+   - `security_gate.enabled = true` in `platform.auto.tfvars`. The plan shows
+     every protected repository's ruleset gaining the code scanning rule and
+     the `dependency-review` check.
+   - In `scripts/platform-health.json`, add `code_scanning` to
+     `platformRepository.mainBranch.rules` and `dependency-review` to its
+     `checks`.
+   - After merging, gate this repository too:
+     `.\scripts\Initialize-ControlRepo.ps1 <same parameters as step 5> -SecurityGate -Apply`.
+6. **Prove it.** In a sandbox repository, open a pull request that adds a
+   workflow step running `echo "${{ github.event.pull_request.title }}"` (a
+   script injection CodeQL rates high or above). The merge box says code
+   scanning found a problem and the merge is blocked. Close it unmerged.
+
+### A repository that deploys
+
+Give its entry the environments it deploys to:
+
+```hcl
+notes-api = {
+  description  = "Notes API"
+  template     = "repository-template"
+  environments = ["nonprod", "training", "prod"]
+  properties = { ... }
+}
+```
+
+The plan creates each Environment (deploys from `main` only, no admin bypass,
+prod waits for a platform owner) and opts the repository in to the OIDC
+subject. `terraform output deployments` lists the subject to pin each
+environment's federated credential to; `terraform-azurerm-web-app` builds the
+same subject itself. The repository then deploys by calling the approved
+pipeline ([platform-workflows](../templates/platform-workflows/README.md)).
+Validation refuses `environments` while the gate is off or in the
+`experimental` tier: nothing ungated deploys.
+
+### Private deployment runners
+
+Needs GitHub Team or Enterprise Cloud on the org (Azure private networking and
+larger runners aren't on Free), and an Azure region GitHub supports for it.
+
+1. Build the network: `ai-landing-zone-lab` with `github_runner_network` set
+   creates the delegated subnet and the `GitHub.Network/networkSettings`
+   resource. Its output is the GitHub ID for step 2.
+2. Org Settings > Hosted compute networking > New network configuration >
+   Azure private network, with that ID.
+3. Give both Apps Organization > Self-hosted runners (reader Read-only, writer
+   Read and write), and accept the update in each org.
+4. In `environments/<env>.tfvars` set `github_plan = "team"`; in
+   `platform.auto.tfvars` set `deployment_runners.enabled = true`. Merge: the
+   plan creates the runner group (approved workflows only) and its runner.
+5. Join the group to the network configuration, the one step the provider
+   can't do yet: Org Settings > Actions > Runner groups > `private-deploy-runners`
+   > Network configuration. Then set `deployments.runnerGroup` to
+   `private-deploy-runners` in `scripts/platform-health.json`, so the daily
+   check confirms the group stays on the private network.
+
 ## Troubleshooting
 
 | Message | Meaning and fix |
@@ -222,3 +308,5 @@ check, do these **before merging** the pull request that brings them:
 | The same change appears after every apply | A provider quirk: add the attribute to `ignore_changes`, with the reason. |
 | HCP token expiring (emails at 30 and 7 days) | Create a new team token and re-run the bootstrap script with `-Apply`. |
 | Drift job stopped running | GitHub pauses scheduled workflows in public repos after 60 days without activity. Re-enable it under Actions. |
+| A pull request waits on "Code scanning results" | A required tool has no results for it or for `main`. Check the repository's security workflow ran; until it has run on `main` once, an org owner can merge through the bypass |
+| Deployment: `AADSTS700213: No matching federated identity record found` | The OIDC subject doesn't match the credential. Compare the subject in `terraform output deployments` with the federated credential, and check the caller uses the approved pipeline `@main` from its Environment |

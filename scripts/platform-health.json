@@ -46,7 +46,11 @@
         "metadata": "read",
         "organization_administration": "read",
         "members": "read",
-        "organization_custom_properties": "read"
+        "organization_custom_properties": "read",
+        "actions": "read",
+        "environments": "read",
+        "secrets": "read",
+        "organization_secrets": "read"
       }
     },
     "writer": {
@@ -57,13 +61,27 @@
         "repository_custom_properties": "write",
         "organization_administration": "write",
         "members": "write",
-        "organization_custom_properties": "admin"
+        "organization_custom_properties": "admin",
+        "actions": "write"
       }
     }
   },
   "classification": {
     "property": "criticality",
     "exclude": [".github"]
+  },
+  "deployments": {
+    "description": "Every environment in every repository deploys from this branch only, with no admin bypass, and no secret name looks like a stored deployment credential: deployments sign in with OIDC. Set runnerGroup to deployment_runners.runner_group once private runners are switched on.",
+    "branch": "main",
+    "forbiddenSecretPatterns": [
+      "^AZURE_CREDENTIALS$",
+      "CLIENT_SECRET",
+      "PUBLISH_?PROFILE",
+      "^AZURE_.*(PASSWORD|SECRET|KEY)$",
+      "^ARM_(CLIENT_SECRET|CLIENT_CERTIFICATE|ACCESS_KEY)",
+      "SERVICE_PRINCIPAL"
+    ],
+    "runnerGroup": null
   },
   "platformRepository": {
     "environments": [

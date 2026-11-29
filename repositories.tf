@@ -30,4 +30,15 @@ module "repository" {
       permission = permission
     }
   }
+
+  # Only a repository that deploys gets Environments, and opts in to the
+  # OIDC subject that names the approved pipeline.
+  environments = {
+    for environment in each.value.environments : environment => {
+      reviewer_team_ids = [for team in var.deployment_environments[environment].reviewer_teams : github_team.this[team].id]
+      wait_timer        = var.deployment_environments[environment].wait_timer
+    }
+  }
+  deployment_branch   = local.deployment_branch
+  oidc_subject_claims = contains(local.deploying_repositories, each.key) ? var.deployment_identity.oidc_subject_claims : null
 }

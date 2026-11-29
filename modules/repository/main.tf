@@ -156,6 +156,26 @@ resource "github_repository_ruleset" "default_branch" {
         }
       }
     }
+
+    # The security gate: each required tool must have analysed the pull
+    # request, and a pull request that introduces an alert at or above the
+    # threshold can't merge. Alerts already on main don't block unrelated
+    # pull requests; they block deployments instead (the approved pipeline).
+    dynamic "required_code_scanning" {
+      for_each = var.branch_rules.required_code_scanning == null ? [] : [var.branch_rules.required_code_scanning]
+
+      content {
+        dynamic "required_code_scanning_tool" {
+          for_each = toset(required_code_scanning.value.tools)
+
+          content {
+            tool                      = required_code_scanning_tool.value
+            security_alerts_threshold = required_code_scanning.value.security_alerts_threshold
+            alerts_threshold          = required_code_scanning.value.alerts_threshold
+          }
+        }
+      }
+    }
   }
 
   lifecycle {
@@ -173,4 +193,54 @@ resource "github_team_repository" "this" {
   team_id    = each.value.team_id
   repository = github_repository.this.name
   permission = each.value.permission
+}
+
+# --- Deployments ---------------------------------------------------------------
+# Every Environment deploys from the default branch only, so every deployment
+# has passed the branch rules and the security gate. Repository admins can't
+# skip an Environment's rules, and where reviewers are set, the person who
+# started the run can't approve their own deployment.
+
+resource "github_repository_environment" "this" {
+  for_each = var.environments
+
+  repository          = github_repository.this.name
+  environment         = each.key
+  wait_timer          = each.value.wait_timer
+  can_admins_bypass   = false
+  prevent_self_review = length(each.value.reviewer_team_ids) > 0
+
+  dynamic "reviewers" {
+    for_each = length(each.value.reviewer_team_ids) > 0 ? [1] : []
+
+    content {
+      teams = [for id in each.value.reviewer_team_ids : tonumber(id)]
+    }
+  }
+
+  deployment_branch_policy {
+    protected_branches     = false
+    custom_branch_policies = true
+  }
+}
+
+resource "github_repository_environment_deployment_policy" "this" {
+  for_each = var.environments
+
+  repository     = github_repository.this.name
+  environment    = github_repository_environment.this[each.key].environment
+  branch_pattern = var.deployment_branch
+}
+
+# The OIDC subject a cloud sees from this repository's workflows. With
+# job_workflow_ref in it, a federated credential pinned to the subject only
+# trusts a token asked for by the approved reusable workflow, from this
+# repository's Environment. GitHub applies the org's template to a repository
+# only once the repository opts in, so each deploying repository opts in here.
+resource "github_actions_repository_oidc_subject_claim_customization_template" "this" {
+  count = var.oidc_subject_claims == null ? 0 : 1
+
+  repository         = github_repository.this.name
+  use_default        = false
+  include_claim_keys = var.oidc_subject_claims
 }

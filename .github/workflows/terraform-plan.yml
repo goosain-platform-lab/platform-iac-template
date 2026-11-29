@@ -68,17 +68,24 @@ jobs:
       - name: Every action used here or in templates/ is allowed by the org policy
         run: bash scripts/check-actions-allowlist.sh
 
-      - name: The org's starter workflow matches the template's CI
+      - name: Only the approved pipelines deploy, with OIDC, from main
+        run: bash scripts/check-deploy-policy.sh
+
+      - name: The org's starter workflows match the template's
         run: |
           set -euo pipefail
-          # From "name:" on, the two copies differ only in the starter
-          # workflow's $default-branch placeholder.
-          if ! diff -u \
-              <(sed -n '/^name:/,$p' templates/repository-template/.github/workflows/ci.yml) \
-              <(sed -n '/^name:/,$p' templates/dotgithub/workflow-templates/ci.yml | sed 's/\$default-branch/main/'); then
-            echo "::error::templates/dotgithub/workflow-templates/ci.yml and templates/repository-template/.github/workflows/ci.yml have drifted apart. Make the same change in both."
-            exit 1
-          fi
+          # From "name:" on, each pair differs only in the starter workflow's
+          # $default-branch placeholder.
+          failed=0
+          for workflow in ci.yml security.yml; do
+            if ! diff -u \
+                <(sed -n '/^name:/,$p' "templates/repository-template/.github/workflows/${workflow}") \
+                <(sed -n '/^name:/,$p' "templates/dotgithub/workflow-templates/${workflow}" | sed 's/\$default-branch/main/'); then
+              echo "::error::templates/dotgithub/workflow-templates/${workflow} and templates/repository-template/.github/workflows/${workflow} have drifted apart. Make the same change in both."
+              failed=1
+            fi
+          done
+          exit "$failed"
 
       - name: Health check unit tests
         run: node --test scripts/platform-health.test.js

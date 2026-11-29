@@ -22,7 +22,10 @@
       5. This repository's own settings: squash-only merges, merged branches
          deleted, secret scanning, push protection, Dependabot alerts and updates.
       6. Ruleset default-branch-protection on main: changes arrive by pull request
-         with code-owner review, and the checks and plan jobs must pass.
+         with code-owner review, and the checks and plan jobs must pass. With
+         -SecurityGate, also the security gate: CodeQL and Trivy results, with
+         no new high or critical security alert, and the dependency-review check.
+         Add it once the security workflow has run on main (docs/setup.md).
 
     The HCP Terraform token and the billing email are prompted for (or read from
     $env:TF_API_TOKEN and $env:ORG_BILLING_EMAIL), never passed as parameters,
@@ -76,6 +79,8 @@ param(
 
     [string] $TfCloudBaseUri = 'https://app.terraform.io',
 
+    [switch] $SecurityGate,
+
     [switch] $Apply
 )
 
@@ -96,7 +101,12 @@ $workspacePrefix = 'github-platform'
 $rulesetName = 'default-branch-protection'
 if (-not $PSBoundParameters.ContainsKey('RequiredChecks')) {
     $RequiredChecks = @('checks') + @($Environments | ForEach-Object { "plan ($_)" })
+    if ($SecurityGate) { $RequiredChecks += 'dependency-review' }
 }
+# The same gate as every managed repository (security_gate in
+# platform.auto.tfvars): each tool's results are required, and a pull request
+# that introduces a high or critical security alert can't merge.
+$codeScanningTools = @('CodeQL', 'Trivy')
 
 # --- Output helpers ---------------------------------------------------------
 
@@ -536,18 +546,28 @@ $ruleset = [ordered]@{
         }
     )
 }
+if ($SecurityGate) {
+    $ruleset.rules += @{
+        type       = 'code_scanning'
+        parameters = @{
+            code_scanning_tools = @($codeScanningTools | ForEach-Object {
+                    [ordered]@{ tool = $_; security_alerts_threshold = 'high_or_higher'; alerts_threshold = 'none' }
+                })
+        }
+    }
+}
 $rulesetJson = ConvertTo-Json -InputObject $ruleset -Depth 10
 
 $rulesets = @(Get-GhJson -Path "repos/$Repository/rulesets?per_page=100" -What 'Listing rulesets')
 $existingRuleset = $rulesets | Where-Object { $null -ne $_ -and $_.name -eq $rulesetName -and $_.source_type -eq 'Repository' } | Select-Object -First 1
 if ($null -eq $existingRuleset) {
-    Write-Change "create ruleset $rulesetName (pull request with code-owner review; required checks: $($RequiredChecks -join ', '))"
+    Write-Change "create ruleset $rulesetName (pull request with code-owner review; required checks: $($RequiredChecks -join ', ')$(if ($SecurityGate) { "; code scanning: $($codeScanningTools -join ', ')" }))"
     if ($Apply) {
         $null = Invoke-Gh -Arguments @('api', '--method', 'POST', "repos/$Repository/rulesets", '--input', '-') -InputText $rulesetJson -What "Creating ruleset $rulesetName"
     }
 }
 else {
-    Write-Change "update ruleset $rulesetName (id $($existingRuleset.id)) to the standard definition; required checks: $($RequiredChecks -join ', ')"
+    Write-Change "update ruleset $rulesetName (id $($existingRuleset.id)) to the standard definition; required checks: $($RequiredChecks -join ', ')$(if ($SecurityGate) { "; code scanning: $($codeScanningTools -join ', ')" })"
     if ($Apply) {
         $null = Invoke-Gh -Arguments @('api', '--method', 'PUT', "repos/$Repository/rulesets/$($existingRuleset.id)", '--input', '-') -InputText $rulesetJson -What "Updating ruleset $rulesetName"
     }

@@ -1,0 +1,111 @@
+# Security scanning from the platform template. The org's security gate
+# (security_gate in the platform repository) holds every pull request to these
+# results: one that introduces a high or critical security alert, or adds a
+# dependency with a known high or critical vulnerability, can't merge. Only
+# main deploys (HCP Terraform runs from main), so everything that reaches an
+# environment has passed the gate.
+#
+# Keep the job names: dependency-review is a required check, and code scanning
+# results are required by tool (CodeQL and Trivy).
+#   codeql   the workflows in this repository (actions)
+#   trivy    the Terraform configuration and any Kubernetes manifests
+#
+# The token is read-only except where a job uploads results. Actions are
+# pinned to full commit SHAs, as the org requires, and Dependabot updates them.
+name: security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "23 2 * * 1" # weekly, so new checks run against main too
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  codeql:
+    name: codeql (actions)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+      security-events: write # upload results to code scanning
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: actions
+          build-mode: none
+
+      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: /language:actions
+
+  trivy:
+    name: trivy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write # upload results to code scanning
+    env:
+      # Installed from its release with the archive's SHA-256 pinned here, so
+      # no third-party action runs and a replaced release asset can't either
+      # (Trivy's release channel was compromised in March 2026). To update,
+      # take the hash from that release's checksums file and change both.
+      TRIVY_VERSION: "0.76.2"
+      TRIVY_SHA256: bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Trivy (pinned version and checksum)
+        run: |
+          set -euo pipefail
+          archive="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/${archive}"
+          echo "${TRIVY_SHA256}  $RUNNER_TEMP/$archive" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" trivy
+          "$RUNNER_TEMP/trivy" --version
+
+      # Every severity goes to code scanning, so medium and low findings are
+      # visible; the gate decides what blocks (high and critical).
+      - name: Scan the configuration
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/trivy" config --format sarif --output trivy.sarif --exit-code 0 .
+          [[ -s trivy.sarif ]] || { echo "::error::Trivy wrote no SARIF file: the scan did not run."; exit 1; }
+
+      - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: trivy.sarif
+          category: trivy-config
+
+  # Fails a pull request that adds a dependency with a known high or critical
+  # vulnerability (here: the GitHub Actions this repository uses).
+  dependency-review:
+    name: dependency-review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294 # v5.0.0
+        with:
+          fail-on-severity: high

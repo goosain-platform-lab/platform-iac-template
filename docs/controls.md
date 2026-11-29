@@ -22,6 +22,7 @@ The decisions behind the bigger ones are recorded in [docs/adr](adr/).
 | Pull requests, drift and health checks are read-only | Reader App, read-only permissions | No pull request, even a malicious one, can change GitHub | The reader App's permissions page |
 | The writer key is reachable only from main | `GH_APP_WRITER_PRIVATE_KEY` is an Environment secret; both Environments accept main only | Workflow code on a PR branch can't read it | Environment settings > Deployment branches |
 | HCP team token with an expiry | `TF_API_TOKEN` | Organization tokens can't run Terraform; user tokens are tied to a person | HCP > Settings > API tokens |
+| The one exception to OIDC only | These Environment secrets deploy GitHub settings, not Azure resources, and GitHub has no OIDC trust for App tokens ([ADR 0007](adr/0007-deployment-security-posture.md)) | Every Azure deployment uses OIDC; this pipeline's keys never leave `main` | Environment settings |
 | The checkout token isn't left behind | `persist-credentials: false` on every checkout | Later steps can't reuse it | The workflow files |
 | Secrets never enter git or logs | `*.pem` ignored; tfvars hold config only; `billing_email` is `sensitive`; push protection on this repo | Nothing secret is committed or printed | Push a fake key: push protection blocks it |
 | Both Apps hold exactly the permissions they need | `platform-health` compares each installation with `scripts/platform-health.json` | A missed permission update or a quietly widened App is caught the next morning | Remove a permission: the health issue opens |
@@ -63,6 +64,7 @@ less; to need less, change its tier.
 | Conversations resolved before merging | Yes | Yes | No | |
 | Linear history | Yes | No | No | |
 | Required check `build-and-test` | Yes | Yes | No | |
+| Security gate: code scanning (no new high or critical) and `dependency-review` | Yes | Yes | Yes | |
 | Signed commits | Off, waits on a signing-key policy | | | |
 | Bypass | Org owners, through a pull request only | The same | The same | |
 
@@ -83,6 +85,25 @@ less; to need less, change its tier.
 | Team access from one matrix, no standing admin | The same access everywhere; admin needs an explicit, reviewed exception | Grant a team admin: the tests fail |
 | New repositories start from the template | CI, CODEOWNERS and Dependabot are there from the first commit | `template = "repository-template"`, or `"terraform-module-template"` for Terraform; [templates.md](templates.md) |
 | Platform owners approve every Terraform change | Code owner review in every tier, with CODEOWNERS naming `platform-owners` in Terraform repositories | `templates/terraform-module-template/.github/CODEOWNERS`; `team_access` on each Terraform repository |
+
+## Deployments
+
+The deployment security posture ([ADR 0007](adr/0007-deployment-security-posture.md)).
+Where a control is switched off, it is built and tested, and `terraform output switched_off` says so.
+
+| Control | Where | Why | How to check |
+|---|---|---|---|
+| **Security gate:** a pull request that introduces a high or critical security finding can't merge | `security_gate`: every protected tier's ruleset requires code scanning results (CodeQL; Trivy too for Terraform) at `high_or_higher`, and the `dependency-review` check. Off until every repository reports on `main` | A finding is fixed before it reaches `main`. Only new findings block; deleting the scan blocks the merge instead of passing it | Open a pull request with a script injection in a workflow: the merge is blocked ([setup](setup.md#deployment-security-posture), step 6) |
+| Every repository is scanned the same way | The templates' `security.yml`; the platform repository's own `security.yml` | Every environment is covered, not just prod | Security > Code scanning in any repository |
+| **Nothing with an open high or critical finding deploys** | The approved pipeline's `security-gate` job | A finding raised after merging (a new CodeQL query, say) still stops the next deployment. Accepting a risk means dismissing the alert with its reason | Leave a high alert open on `main`: the deploy run fails at `security-gate` |
+| **Deploy from `main` only**, every environment | `deployment_environments`: Terraform creates `nonprod`, `training` and `prod` with one deployment branch, `main`, and no admin bypass; prod waits for a platform owner | Everything that deploys has passed the branch rules and the gate | Tested; Settings > Environments in a deploying repository |
+| Nothing ungated deploys | Validation: a repository with `environments` needs a protected tier and the gate on | An experiment can't quietly start deploying | Tested |
+| **OIDC only, approved pipelines only** | `deployment_identity`: the OIDC subject includes `job_workflow_ref`, set org-wide and opted in by each deploying repository. Federated credentials are pinned to the subjects in `terraform output deployments` | No stored secret exists to leak or revoke; nobody deploys from their own machine, a fork or another CI system | Tested; a run of any other workflow gets `AADSTS700213` from Azure |
+| The approved pipelines are guarded | `platform-workflows` is tier-1, code-owned and writable by platform owners only; its CI keeps every deploy workflow on the private runners, with OIDC, from `main` | Changing what Azure trusts takes a platform owner's review | Tested; the `platform-workflows` CI |
+| Azure actions only in the approved pipelines; no stored credentials anywhere | `scripts/check-deploy-policy.sh` in `checks`, over this repository and every template | A template can't ship a second way to deploy | Add `azure/login` or `creds:` to a template: `checks` fails |
+| Stored credentials and hand-made environments are caught | `platform-health`, daily, every repository in both orgs | Terraform can't see what it doesn't manage | [health.md](health.md) |
+| **Private runners only** | `deployment_runners`: a GitHub-hosted runner on an Azure VNet, in a group that accepts the approved workflows only. **Off:** needs GitHub Team or Enterprise Cloud | Backends have public network access off; the shared runners can't reach them | Tested; `platform-health` once switched on |
+| Key Vault, last | Repository by repository; `terraform-azurerm-web-app` reads secrets as Key Vault references | App settings and secrets leave pipelines and app settings | The module's tests |
 
 ## Nothing is deleted
 
@@ -175,6 +196,8 @@ removed {
 | Environments on private repositories | no | yes | yes |
 | Required reviewers on private repositories | no | no | yes |
 | Secret scanning on private repositories | no | paid add-on | paid add-on |
+| Code scanning merge protection on private repositories | no | paid add-on | paid add-on |
+| Larger runners and Azure private networking | no | yes | yes |
 | Internal repositories | no | no | yes |
 
 Set `github_plan` in each environment file; validation enforces these limits.
@@ -210,3 +233,5 @@ Found by reading the provider's source code
 | Copilot seats | A licensing decision, not configuration | |
 | Creating the GitHub Apps and changing their permissions | GitHub requires the browser flow | `platform-health`, daily |
 | HCP organization and token | One-time account setup | |
+| Joining the private runner group to the Azure network configuration | The provider can't set a runner group's network configuration yet | `platform-health`, daily, once private runners are switched on |
+| Accepting a security finding as a risk | A risk decision: dismiss the alert in code scanning with its reason, and it stops blocking merges and deployments | Code scanning keeps the dismissal, who made it and why |
