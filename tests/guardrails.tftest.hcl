@@ -2,7 +2,14 @@
 # before anything reaches GitHub. Each run feeds in one mistake. Run alongside
 # baseline.tftest.hcl with an environment's var file (see that file).
 
-mock_provider "github" {}
+mock_provider "github" {
+  # Environment reviewers are team IDs, which GitHub returns as numbers.
+  mock_resource "github_team" {
+    defaults = {
+      id = "42"
+    }
+  }
+}
 
 variables {
   billing_email               = "platform-owner@lab.test"
@@ -17,6 +24,10 @@ variables {
     contains-personal-data = "no"
     technical-owner        = "lead-developers"
   }
+
+  # The runs below bring their own repositories, so the approved pipeline's
+  # repository isn't there: runs that test deployments name it themselves.
+  deployment_identity = { approved_workflows = [] }
 }
 
 # --- Repositories and access ---------------------------------------------------
@@ -352,5 +363,156 @@ run "creates_new_repositories_from_the_template" {
   assert {
     condition     = module.repository["demo-worker"].protection.ruleset.name == "default-branch-protection" && module.repository["repository-template"].template == null
     error_message = "A repository created from a template still gets its tier's ruleset, and the template itself starts empty."
+  }
+}
+
+# --- Deployment security posture -----------------------------------------------
+
+run "the_security_gate_sends_nothing_while_it_is_off" {
+  command = plan
+  variables {
+    security_gate = { enabled = false, required_status_checks = ["dependency-review"] }
+    repositories  = { demo-api = { description = "Not yet gated", code_scanning_tools = ["Trivy"] } }
+  }
+  assert {
+    condition     = length(module.repository["demo-api"].protection.ruleset.code_scanning) == 0 && !contains(module.repository["demo-api"].protection.ruleset.required_status_checks, "dependency-review")
+    error_message = "A switched-off gate must add neither the code scanning rule nor its checks."
+  }
+}
+
+run "the_security_gate_blocks_high_and_critical_findings" {
+  command = plan
+  variables {
+    security_gate = { enabled = true, required_status_checks = ["dependency-review"] }
+    repositories  = { demo-module = { description = "Terraform, scanned twice", code_scanning_tools = ["Trivy"] } }
+  }
+  assert {
+    condition = jsonencode(module.repository["demo-module"].protection.ruleset.code_scanning) == jsonencode({
+      CodeQL = "high_or_higher/none"
+      Trivy  = "high_or_higher/none"
+    })
+    error_message = "With the gate on, the org's tools and the repository's own must each block high and critical security alerts."
+  }
+  assert {
+    condition     = contains(module.repository["demo-module"].protection.ruleset.required_status_checks, "dependency-review")
+    error_message = "With the gate on, dependency review must be a required check, even in tier-3."
+  }
+}
+
+run "rejects_a_gate_that_lets_security_findings_through" {
+  command = plan
+  variables {
+    security_gate = { enabled = true, security_alerts_threshold = "none" }
+  }
+  expect_failures = [var.security_gate]
+}
+
+run "rejects_deploying_while_the_security_gate_is_off" {
+  command = plan
+  variables {
+    security_gate = { enabled = false }
+    repositories  = { demo-api = { description = "Would deploy ungated", environments = ["nonprod"] } }
+  }
+  expect_failures = [var.repositories]
+}
+
+run "rejects_deploying_from_an_unprotected_tier" {
+  command = plan
+  variables {
+    security_gate = { enabled = true }
+    repositories  = { demo-spike = { description = "An experiment that deploys", properties = { criticality = "experimental" }, environments = ["nonprod"] } }
+  }
+  expect_failures = [var.repositories]
+}
+
+run "rejects_an_environment_that_is_not_defined" {
+  command = plan
+  variables {
+    security_gate = { enabled = true }
+    repositories  = { demo-api = { description = "Deploys somewhere unknown", environments = ["staging"] } }
+  }
+  expect_failures = [var.repositories]
+}
+
+run "every_environment_deploys_from_main_through_the_approved_pipeline" {
+  command = plan
+  variables {
+    security_gate = { enabled = true }
+    deployment_identity = {
+      oidc_subject_claims = ["repo", "context", "job_workflow_ref"]
+      approved_workflows  = ["platform-workflows/.github/workflows/deploy-azure-web-app.yml"]
+    }
+    repositories = {
+      platform-workflows = { description = "The approved pipelines", properties = { criticality = "tier-1" } }
+      demo-api           = { description = "Deploys to every environment", environments = ["nonprod", "training", "prod"] }
+    }
+  }
+  assert {
+    condition = alltrue([
+      for environment in values(module.repository["demo-api"].protection.environments) :
+      join(",", environment.branches) == "main" && !environment.any_branch && !environment.admins_can_bypass
+    ]) && length(module.repository["demo-api"].protection.environments) == 3
+    error_message = "Each environment must exist, deploy from main only, and refuse an admin bypass."
+  }
+  assert {
+    condition     = module.repository["demo-api"].protection.environments["prod"].has_reviewers && !module.repository["demo-api"].protection.environments["nonprod"].has_reviewers
+    error_message = "Prod waits for its reviewers; nonprod has none."
+  }
+  assert {
+    condition     = jsonencode(module.repository["demo-api"].protection.oidc_subject_claims) == jsonencode(["repo", "context", "job_workflow_ref"]) && module.repository["platform-workflows"].protection.oidc_subject_claims == null
+    error_message = "A deploying repository must opt in to the OIDC subject template; one that doesn't deploy keeps GitHub's default."
+  }
+  assert {
+    condition     = output.deployments.oidc_subjects["demo-api/prod/deploy-azure-web-app.yml"] == "repo:${var.github_org}/demo-api:environment:prod:job_workflow_ref:${var.github_org}/platform-workflows/.github/workflows/deploy-azure-web-app.yml@refs/heads/main"
+    error_message = "The published subject must name the repository, the environment and the approved workflow on main, in the order GitHub builds it."
+  }
+}
+
+run "rejects_oidc_claims_github_does_not_have" {
+  command = plan
+  variables {
+    deployment_identity = { oidc_subject_claims = ["repo", "workflow_file"] }
+  }
+  expect_failures = [var.deployment_identity]
+}
+
+run "rejects_an_approved_workflow_outside_managed_repositories" {
+  command = plan
+  variables {
+    deployment_identity = { approved_workflows = ["someone-elses-repo/.github/workflows/deploy.yml"] }
+  }
+  expect_failures = [var.deployment_identity]
+}
+
+run "rejects_private_runners_on_the_free_plan" {
+  command = plan
+  variables {
+    github_plan        = "free"
+    deployment_runners = { enabled = true }
+    deployment_identity = {
+      approved_workflows = ["platform-workflows/.github/workflows/deploy-azure-web-app.yml"]
+    }
+    repositories = { platform-workflows = { description = "The approved pipelines", properties = { criticality = "tier-1" } } }
+  }
+  expect_failures = [var.deployment_runners]
+}
+
+run "private_runners_take_jobs_from_the_approved_workflows_only" {
+  command = plan
+  variables {
+    github_plan        = "team"
+    deployment_runners = { enabled = true }
+    deployment_identity = {
+      approved_workflows = ["platform-workflows/.github/workflows/deploy-azure-web-app.yml"]
+    }
+    repositories = { platform-workflows = { description = "The approved pipelines", properties = { criticality = "tier-1" } } }
+  }
+  assert {
+    condition = (
+      github_actions_runner_group.deploy[0].restricted_to_workflows &&
+      jsonencode(github_actions_runner_group.deploy[0].selected_workflows) == jsonencode(["${var.github_org}/platform-workflows/.github/workflows/deploy-azure-web-app.yml@main"]) &&
+      github_actions_hosted_runner.deploy[0].public_ip_enabled == false
+    )
+    error_message = "The private runner group must accept the approved workflows only, and its runner must not use a public IP."
   }
 }

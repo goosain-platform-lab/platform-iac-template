@@ -12,3 +12,4 @@ change its decision: a later record replaces it, and says so.
 | [0004](0004-templates-published-by-an-owner.md) | Templates published by an owner, not the pipeline | Accepted |
 | [0005](0005-health-check-beside-drift.md) | A health check beside the drift check | Accepted |
 | [0006](0006-settings-the-reader-cannot-see.md) | Settings the read-only App can't see | Accepted |
+| [0007](0007-deployment-security-posture.md) | Deployment security posture: security gate, main only, OIDC only, private runners | Accepted |

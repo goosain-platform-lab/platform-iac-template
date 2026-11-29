@@ -3,6 +3,8 @@
   "values": {
     "CODE_OWNERS_TEAM": "lead-developers",
     "PLATFORM_OWNERS_TEAM": "platform-owners",
+    "DEPLOY_RUNNER_GROUP": "private-deploy-runners",
+    "DEPLOY_ENVIRONMENTS": "nonprod training prod",
     "SECURITY_CONTACT": "",
     "SUPPORT_CONTACT": ""
   },
@@ -11,13 +13,19 @@
       "name": "repository-template",
       "source": "repository-template",
       "enabled": true,
-      "reason": "The starting point for new repositories: CI that reports the build-and-test check, CODEOWNERS for the lead developers, Dependabot for Actions and a .gitignore."
+      "reason": "The starting point for new repositories: CI that reports the build-and-test check, the security workflow the security gate requires (CodeQL, dependency review), CODEOWNERS for the lead developers, Dependabot for Actions and a .gitignore."
     },
     {
       "name": "terraform-module-template",
       "source": "terraform-module-template",
       "enabled": true,
-      "reason": "The starting point for Terraform repositories: Terraform CI (fmt, validate, tflint, tests, Checkov) that reports the build-and-test check, CODEOWNERS for the platform owners, Dependabot for Actions and Terraform, tflint config and a .gitignore."
+      "reason": "The starting point for Terraform repositories: Terraform CI (fmt, validate, tflint, tests) that reports the build-and-test check, the security workflow the security gate requires (CodeQL, Trivy, dependency review), CODEOWNERS for the platform owners, Dependabot for Actions and Terraform, tflint config and a .gitignore."
+    },
+    {
+      "name": "platform-workflows",
+      "source": "platform-workflows",
+      "enabled": true,
+      "reason": "The approved deployment pipelines: the only reusable workflows a cloud trusts and the private runners accept. Security gate, main only, OIDC only. CODEOWNERS for the platform owners."
     },
     {
       "name": ".github",

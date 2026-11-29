@@ -38,6 +38,11 @@ output "protection" {
         no_deletion_or_force_push = ruleset.rules[0].deletion && ruleset.rules[0].non_fast_forward
         required_status_checks    = sort([for check in flatten(ruleset.rules[0].required_status_checks[*].required_check) : check.context])
         bypass                    = [for actor in ruleset.bypass_actors : "${actor.actor_type} via ${actor.bypass_mode}"]
+        # Tool => "security threshold/alerts threshold"; empty while the gate is off.
+        code_scanning = {
+          for tool in flatten(ruleset.rules[0].required_code_scanning[*].required_code_scanning_tool) :
+          tool.tool => "${tool.security_alerts_threshold}/${tool.alerts_threshold}"
+        }
       }
     ])
     archive_on_destroy = github_repository.this.archive_on_destroy
@@ -47,6 +52,18 @@ output "protection" {
     ]) : false
     dependabot_alerts  = github_repository_vulnerability_alerts.this.enabled
     dependabot_updates = github_repository_dependabot_security_updates.this.enabled
+
+    # Each Environment, read back from the planned resources.
+    environments = {
+      for name, environment in github_repository_environment.this : name => {
+        branches            = [github_repository_environment_deployment_policy.this[name].branch_pattern]
+        any_branch          = environment.deployment_branch_policy[0].protected_branches || !environment.deployment_branch_policy[0].custom_branch_policies
+        admins_can_bypass   = environment.can_admins_bypass
+        has_reviewers       = length(environment.reviewers) > 0
+        prevent_self_review = environment.prevent_self_review
+      }
+    }
+    oidc_subject_claims = one(github_actions_repository_oidc_subject_claim_customization_template.this[*].include_claim_keys)
   }
 }
 

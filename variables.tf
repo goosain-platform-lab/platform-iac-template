@@ -251,6 +251,129 @@ variable "tier_policies" {
   }
 }
 
+# --- Deployment security posture: set in platform.auto.tfvars -----------------
+# See docs/adr/0007-deployment-security-posture.md.
+
+variable "security_gate" {
+  description = "Nothing with a new high or critical security finding merges. Adds a code scanning rule and the dependency review check to every protected tier's ruleset. Switched off until every managed repository reports code scanning on its default branch."
+  type = object({
+    enabled                   = optional(bool, false)
+    security_alerts_threshold = optional(string, "high_or_higher")
+    alerts_threshold          = optional(string, "none")
+    code_scanning_tools       = optional(list(string), ["CodeQL"])
+    required_status_checks    = optional(list(string), [])
+  })
+  default = {}
+
+  validation {
+    condition     = contains(["critical", "high_or_higher", "medium_or_higher", "all"], var.security_gate.security_alerts_threshold)
+    error_message = "security_gate.security_alerts_threshold must be critical, high_or_higher, medium_or_higher or all. none would let any security finding through."
+  }
+
+  validation {
+    condition     = contains(["none", "errors", "errors_and_warnings", "all"], var.security_gate.alerts_threshold)
+    error_message = "security_gate.alerts_threshold must be none, errors, errors_and_warnings or all."
+  }
+
+  validation {
+    condition     = length(var.security_gate.code_scanning_tools) > 0 && alltrue([for tool in var.security_gate.code_scanning_tools : length(trimspace(tool)) > 0])
+    error_message = "security_gate.code_scanning_tools needs at least one tool name, as it appears in code scanning (e.g. CodeQL)."
+  }
+
+  validation {
+    condition     = alltrue([for check in var.security_gate.required_status_checks : length(trimspace(check)) > 0])
+    error_message = "Required status check names cannot be empty."
+  }
+}
+
+variable "deployment_environments" {
+  description = "The GitHub Environments a repository may deploy to, keyed by name (lower-case kebab-case). Each deploys from the default branch only; reviewer_teams must approve every deployment to it."
+  type = map(object({
+    reviewer_teams = optional(list(string), [])
+    wait_timer     = optional(number, 0)
+  }))
+  default = {}
+
+  validation {
+    condition     = alltrue([for name in keys(var.deployment_environments) : can(regex("^[a-z0-9]+(-[a-z0-9]+)*$", name))])
+    error_message = "Environment names must be lower-case kebab-case (e.g. nonprod), like every other name in this config."
+  }
+
+  validation {
+    condition     = alltrue(flatten([for environment in values(var.deployment_environments) : [for team in environment.reviewer_teams : contains(keys(var.teams), team)]]))
+    error_message = "deployment_environments reviewer_teams may only name teams defined in var.teams."
+  }
+
+  validation {
+    condition     = alltrue([for environment in values(var.deployment_environments) : environment.wait_timer >= 0 && environment.wait_timer <= 43200])
+    error_message = "An environment's wait_timer must be between 0 and 43200 minutes."
+  }
+}
+
+variable "deployment_identity" {
+  description = "How a cloud recognises an approved deployment: the claims in every deploying repository's OIDC subject, and the reusable workflows that are the approved pipelines, as <repository>/.github/workflows/<file>.yml in this org, used from the default branch."
+  type = object({
+    oidc_subject_claims = optional(list(string), ["repo", "context", "job_workflow_ref"])
+    approved_workflows  = optional(list(string), [])
+  })
+  default = {}
+
+  validation {
+    condition = alltrue([
+      for claim in var.deployment_identity.oidc_subject_claims : contains([
+        "actor", "actor_id", "base_ref", "context", "enterprise", "enterprise_id", "environment", "event_name",
+        "head_ref", "job_workflow_ref", "job_workflow_sha", "ref", "ref_type", "repo", "repository",
+        "repository_id", "repository_owner", "repository_owner_id", "repository_visibility",
+        "runner_environment", "sha", "workflow", "workflow_ref", "workflow_sha",
+      ], claim)
+    ])
+    error_message = "deployment_identity.oidc_subject_claims may only name OIDC claims GitHub can put in a subject (e.g. repo, context, job_workflow_ref)."
+  }
+
+  validation {
+    condition     = alltrue([for workflow in var.deployment_identity.approved_workflows : can(regex("^[a-z0-9]+(-[a-z0-9]+)*/\\.github/workflows/[a-z0-9-]+\\.ya?ml$", workflow))])
+    error_message = "approved_workflows entries look like platform-workflows/.github/workflows/deploy-azure-web-app.yml: a repository in this org, then the workflow's path, with no @ref (the default branch is implied)."
+  }
+
+  validation {
+    condition     = alltrue([for workflow in var.deployment_identity.approved_workflows : contains(keys(var.repositories), split("/", workflow)[0])])
+    error_message = "Every approved workflow must live in a repository this code manages, so its branch rules and code owners are enforced too."
+  }
+}
+
+variable "deployment_runners" {
+  description = "Private runners for deployments: a runner group that only the approved workflows can use, holding a GitHub-hosted runner joined to an Azure VNet. Needs GitHub Team or Enterprise Cloud."
+  type = object({
+    enabled         = optional(bool, false)
+    runner_group    = optional(string, "private-deploy-runners")
+    runner_name     = optional(string, "private-deploy-ubuntu")
+    image_id        = optional(string, "2306")
+    size            = optional(string, "2-core")
+    maximum_runners = optional(number, 4)
+  })
+  default = {}
+
+  validation {
+    condition     = !var.deployment_runners.enabled || var.github_plan != "free"
+    error_message = "Private deployment runners need GitHub Team or Enterprise Cloud: on Free there are no GitHub-hosted larger runners and no Azure private networking. Leave deployment_runners.enabled = false, or raise github_plan."
+  }
+
+  validation {
+    condition     = can(regex("^[a-z0-9]+(-[a-z0-9]+)*$", var.deployment_runners.runner_group)) && can(regex("^[a-z0-9]+(-[a-z0-9]+)*$", var.deployment_runners.runner_name))
+    error_message = "The runner group and runner names are lower-case kebab-case, so the name in runs-on matches what GitHub shows."
+  }
+
+  validation {
+    condition     = var.deployment_runners.maximum_runners >= 1 && var.deployment_runners.maximum_runners <= 20
+    error_message = "deployment_runners.maximum_runners must be between 1 and 20: it caps what the runners can cost."
+  }
+
+  validation {
+    condition     = !var.deployment_runners.enabled || length(var.deployment_identity.approved_workflows) > 0
+    error_message = "Private deployment runners are restricted to the approved workflows, so list at least one in deployment_identity.approved_workflows."
+  }
+}
+
 variable "repositories" {
   description = "Repositories to create and protect, keyed by repository name (lower-case kebab-case, e.g. demo-api). Each one must say why it exists and carry a value for every required custom property."
   type = map(object({
@@ -266,6 +389,8 @@ variable "repositories" {
     ruleset_enforcement             = optional(string, "active")
     required_approving_review_count = optional(number)
     required_status_checks          = optional(list(string), [])
+    code_scanning_tools             = optional(list(string), [])
+    environments                    = optional(list(string), [])
     team_access                     = optional(map(string), {})
   }))
 
@@ -370,6 +495,28 @@ variable "repositories" {
   validation {
     condition     = alltrue(flatten([for repo in values(var.repositories) : [for role in values(repo.team_access) : contains(["none", "read", "triage", "write", "maintain", "admin"], role)]]))
     error_message = "team_access roles must be none, read, triage, write, maintain or admin (none removes a default grant)."
+  }
+
+  validation {
+    condition     = alltrue(flatten([for repo in values(var.repositories) : [for tool in repo.code_scanning_tools : length(trimspace(tool)) > 0]]))
+    error_message = "Code scanning tool names cannot be empty."
+  }
+
+  validation {
+    condition     = alltrue(flatten([for repo in values(var.repositories) : [for environment in repo.environments : contains(keys(var.deployment_environments), environment)]]))
+    error_message = "A repository may only deploy to environments defined in var.deployment_environments. Unknown: ${join(", ", distinct(flatten([for name, repo in var.repositories : [for environment in repo.environments : "${name}: ${environment}" if !contains(keys(var.deployment_environments), environment)]])))}."
+  }
+
+  # Nothing ungated deploys: a repository with Environments needs a protected
+  # tier (so it has a ruleset at all) and the security gate switched on.
+  validation {
+    condition = alltrue([
+      for repo in values(var.repositories) : length(repo.environments) == 0 || (
+        var.security_gate.enabled &&
+        try(var.tier_policies[merge(var.default_repository_properties, repo.properties)["criticality"]].protected, false)
+      )
+    ])
+    error_message = "A repository that deploys needs a protected tier and security_gate.enabled = true, so nothing ungated reaches an environment. Offending: ${join(", ", [for name, repo in var.repositories : name if length(repo.environments) > 0 && !(var.security_gate.enabled && try(var.tier_policies[merge(var.default_repository_properties, repo.properties)["criticality"]].protected, false))])}."
   }
 }
 

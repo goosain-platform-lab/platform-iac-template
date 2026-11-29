@@ -29,12 +29,28 @@ if grep -qE '^[[:space:]]*github_owned_allowed[[:space:]]*=[[:space:]]*true' "$c
   github_owned_allowed=true
 fi
 
+# The org's own reusable workflows (the approved deployment pipelines) are
+# allowed by the "selected" policy without a pattern, and the SHA pinning
+# policy doesn't cover reusable workflows. They are called @main, the ref the
+# OIDC subject names; scripts/check-deploy-policy.sh enforces that.
+own_orgs=("{{ORGANIZATION}}")
+for tfvars in "$repo_root"/environments/*.tfvars; do
+  org="$(sed -nE 's/^[[:space:]]*github_org[[:space:]]*=[[:space:]]*"([^"]+)".*$/\1/p' "$tfvars")"
+  [[ -n "$org" ]] && own_orgs+=("$org")
+done
+
 errors=0
+own_workflows=0
 for ref in "${refs[@]}"; do
   action="${ref%@*}"
   pin="${ref##*@}"
   repo="$(cut -d/ -f1,2 <<<"$action")"
   owner="${repo%%/*}"
+
+  if [[ "$action" == */.github/workflows/* ]] && printf '%s\n' "${own_orgs[@]}" | grep -qxF "$owner"; then
+    own_workflows=$((own_workflows + 1))
+    continue
+  fi
 
   if [[ "$ref" != *@* || ! "$pin" =~ ^[0-9a-f]{40}$ ]]; then
     echo "::error::$ref is not pinned to a full commit SHA, which the org policy requires."
@@ -56,4 +72,4 @@ if ((errors > 0)); then
   echo "$errors problem(s) found."
   exit 1
 fi
-echo "OK: ${#refs[@]} action reference(s), all SHA-pinned and allowed by the org policy."
+echo "OK: ${#refs[@]} action reference(s), all SHA-pinned and allowed by the org policy (including $own_workflows call(s) to the org's own reusable workflows)."

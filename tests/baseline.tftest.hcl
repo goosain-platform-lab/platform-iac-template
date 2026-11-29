@@ -4,7 +4,14 @@
 #   terraform test -var-file=environments/prod.tfvars
 # The GitHub provider is mocked: no credentials, and nothing touches GitHub.
 
-mock_provider "github" {}
+mock_provider "github" {
+  # Environment reviewers are team IDs, which GitHub returns as numbers.
+  mock_resource "github_team" {
+    defaults = {
+      id = "42"
+    }
+  }
+}
 
 variables {
   billing_email               = "platform-owner@lab.test"
@@ -190,5 +197,80 @@ run "baseline_policy" {
   assert {
     condition     = length(github_team_repository.control_repository) == length(try(var.control_repository.team_access, {}))
     error_message = "Access to the control repository must match var.control_repository exactly."
+  }
+
+  # --- Deployment security posture (docs/adr/0007) ---------------------------
+
+  assert {
+    condition     = contains(["high_or_higher", "medium_or_higher", "all"], var.security_gate.security_alerts_threshold)
+    error_message = "The security gate must block at least high and critical security findings."
+  }
+
+  assert {
+    condition = alltrue([
+      for name, repo in module.repository : (
+        var.security_gate.enabled ? (
+          alltrue([for tool in concat(var.security_gate.code_scanning_tools, var.repositories[name].code_scanning_tools) : lookup(repo.protection.ruleset.code_scanning, tool, "") == "${var.security_gate.security_alerts_threshold}/${var.security_gate.alerts_threshold}"]) &&
+          length(setsubtract(var.security_gate.required_status_checks, repo.protection.ruleset.required_status_checks)) == 0
+          ) : (
+          length(repo.protection.ruleset.code_scanning) == 0
+        )
+      )
+      if repo.protection.ruleset != null
+    ])
+    error_message = "With the security gate on, every protected repository must require each code scanning tool at the gate's thresholds and the gate's checks; with it off, none may reach GitHub."
+  }
+
+  assert {
+    condition = alltrue(flatten([
+      for repo in module.repository : [
+        for environment in values(repo.protection.environments) :
+        join(",", environment.branches) == "main" && !environment.any_branch && !environment.admins_can_bypass
+      ]
+    ]))
+    error_message = "Every environment must deploy from main only, and repository admins must not bypass its rules."
+  }
+
+  assert {
+    condition = alltrue(flatten([
+      for repo in module.repository : [
+        for name, environment in repo.protection.environments :
+        environment.has_reviewers && environment.prevent_self_review
+        if name == "prod"
+      ]
+    ]))
+    error_message = "A prod deployment must wait for an approval, and not from the person who started it."
+  }
+
+  assert {
+    condition     = length(setsubtract(["repo", "context", "job_workflow_ref"], github_actions_organization_oidc_subject_claim_customization_template.this.include_claim_keys)) == 0
+    error_message = "The OIDC subject must name the repository, its environment and the reusable workflow, so a cloud can trust only the approved pipeline."
+  }
+
+  assert {
+    condition = alltrue([
+      for name, repo in module.repository :
+      (length(var.repositories[name].environments) > 0) == (repo.protection.oidc_subject_claims != null) &&
+      (repo.protection.oidc_subject_claims == null || jsonencode(repo.protection.oidc_subject_claims) == jsonencode(var.deployment_identity.oidc_subject_claims))
+    ])
+    error_message = "Exactly the repositories that deploy must opt in to the org's OIDC subject template."
+  }
+
+  assert {
+    condition = alltrue([
+      for workflow in var.deployment_identity.approved_workflows :
+      local.repository_tier[split("/", workflow)[0]] == "tier-1" &&
+      alltrue([for team, permission in module.repository[split("/", workflow)[0]].team_access : contains(["pull", "triage"], permission) if team != "platform-owners"])
+    ])
+    error_message = "The approved pipelines must live in a tier-1 repository that only the platform owners can change."
+  }
+
+  assert {
+    condition = alltrue([
+      for group in github_actions_runner_group.deploy :
+      group.restricted_to_workflows && length(group.selected_workflows) > 0 &&
+      length(setsubtract(group.selected_workflows, local.approved_workflow_runner)) == 0
+    ])
+    error_message = "The private deployment runners must accept jobs from the approved workflows only."
   }
 }

@@ -6,6 +6,9 @@
 // Apps still hold the permissions the pipeline needs, the platform
 // repository's own protections, and whether the last runs worked.
 //
+// It also checks every repository's deployments: environments that accept
+// main only, and no stored deployment credentials (OIDC only).
+//
 // It only reads GitHub. Its one write is the platform-health issue, opened
 // when something needs attention and closed by itself once everything passes.
 // Expectations live in scripts/platform-health.json. Unit tests:
@@ -140,6 +143,92 @@ async function checkClassification(env, expected, platformRepository) {
   return result(env.scope, check, 'pass', `${checked.length} repositories classified`);
 }
 
+// --- Deployments (docs/adr/0007-deployment-security-posture.md) ----------------
+
+// Terraform only sees the environments and secrets it manages. This looks at
+// every repository in the org: each environment must deploy from main only,
+// with no admin bypass, and nothing may hold a stored deployment credential
+// (deployments sign in with OIDC). The platform repository is left out: its
+// own environments are checked below, against what it expects.
+async function checkDeployments(env, expected, platformRepository) {
+  const want = expected.deployments;
+  const patterns = want.forbiddenSecretPatterns.map((pattern) => new RegExp(pattern, 'i'));
+  const isCredential = (name) => patterns.some((pattern) => pattern.test(name));
+  const skip = platformRepository.owner.toLowerCase() === env.org.toLowerCase() ? platformRepository.repo : null;
+  const repositories = (await env.client.paginate('GET /orgs/{org}/repos', { org: env.org, type: 'all', per_page: 100 }))
+    .filter((repo) => !repo.archived && repo.name !== skip);
+
+  const branchProblems = [];
+  const stored = [];
+  let environmentCount = 0;
+  const deploying = new Set();
+
+  const orgSecrets = await env.client.paginate('GET /orgs/{org}/actions/secrets', { org: env.org, per_page: 100 });
+  stored.push(...orgSecrets.filter((secret) => isCredential(secret.name)).map((secret) => `org secret ${secret.name}`));
+
+  for (const repo of repositories) {
+    const params = { owner: env.org, repo: repo.name };
+    const secrets = await env.client.paginate('GET /repos/{owner}/{repo}/actions/secrets', { ...params, per_page: 100 });
+    stored.push(...secrets.filter((secret) => isCredential(secret.name)).map((secret) => `${repo.name}: secret ${secret.name}`));
+
+    const environments = await env.client.paginate('GET /repos/{owner}/{repo}/environments', { ...params, per_page: 100 });
+    for (const environment of environments) {
+      environmentCount += 1;
+      deploying.add(repo.name);
+      const where = `${repo.name}/${environment.name}`;
+      const policy = environment.deployment_branch_policy;
+      if (!policy || !policy.custom_branch_policies) {
+        branchProblems.push(`${where} deploys from ${policy && policy.protected_branches ? 'any protected branch' : 'any branch'}`);
+      } else {
+        const branches = await env.client.paginate('GET /repos/{owner}/{repo}/environments/{environment_name}/deployment-branch-policies', {
+          ...params, environment_name: environment.name, per_page: 100,
+        });
+        const names = branches.map((item) => (item.type === 'tag' ? `tag ${item.name}` : item.name)).sort();
+        if (names.join(',') !== want.branch) branchProblems.push(`${where} deploys from ${names.join(', ') || 'no branch'}`);
+      }
+      if (environment.can_admins_bypass !== false) branchProblems.push(`${where} lets admins bypass its rules`);
+
+      const environmentSecrets = await env.client.paginate('GET /repos/{owner}/{repo}/environments/{environment_name}/secrets', {
+        ...params, environment_name: environment.name, per_page: 100,
+      });
+      stored.push(...environmentSecrets.filter((secret) => isCredential(secret.name)).map((secret) => `${where}: secret ${secret.name}`));
+    }
+  }
+
+  const results = [];
+  const branchCheck = `every environment deploys from ${want.branch} only`;
+  if (branchProblems.length > 0) {
+    results.push(result(env.scope, branchCheck, 'fail', `${branchProblems.join('; ')}. Give the repository its environments in platform.auto.tfvars, so Terraform enforces the policy, or delete the environment.`));
+  } else {
+    results.push(result(env.scope, branchCheck, 'pass', environmentCount === 0 ? 'no repository deploys yet' : `${environmentCount} environment(s) in ${deploying.size} repository(ies)`));
+  }
+  const secretCheck = 'no stored deployment credentials';
+  if (stored.length > 0) {
+    results.push(result(env.scope, secretCheck, 'fail', `${stored.join('; ')}. Deployments sign in with OIDC only: delete the secret and revoke the credential in Azure.`));
+  } else {
+    results.push(result(env.scope, secretCheck, 'pass', `none in the org or its ${repositories.length} repositories`));
+  }
+
+  // Only once deployment_runners is switched on: the group must exist, take
+  // the approved workflows only, and be joined to the Azure network (the one
+  // step the Terraform provider can't do).
+  if (want.runnerGroup) {
+    const groups = await env.client.paginate('GET /orgs/{org}/actions/runner-groups', { org: env.org, per_page: 100 });
+    const group = groups.find((item) => item.name === want.runnerGroup);
+    const runnerCheck = `runner group ${want.runnerGroup}`;
+    if (!group) {
+      results.push(result(env.scope, runnerCheck, 'fail', 'Missing. Switch deployment_runners on in platform.auto.tfvars and apply.'));
+    } else if (!group.restricted_to_workflows) {
+      results.push(result(env.scope, runnerCheck, 'fail', 'Any workflow can use it. Terraform restricts it to the approved workflows: run terraform-apply.'));
+    } else if (!group.network_configuration_id) {
+      results.push(result(env.scope, runnerCheck, 'fail', 'Not joined to the Azure network configuration, so its jobs run on the public network. See docs/setup.md, "Private deployment runners".'));
+    } else {
+      results.push(result(env.scope, runnerCheck, 'pass', 'approved workflows only, on the private network'));
+    }
+  }
+  return results;
+}
+
 // --- The platform repository --------------------------------------------------
 
 async function checkEnvironments(ctx, expected) {
@@ -272,6 +361,7 @@ async function runChecks({ environments, platform, expected, readerSlug, now }) 
     }
     results.push(...await guarded(env.scope, 'GitHub Apps', () => checkApps(env, expected, readerSlug)));
     results.push(...await guarded(env.scope, `every repository has a ${expected.classification.property}`, () => checkClassification(env, expected, platform.repo)));
+    results.push(...await guarded(env.scope, 'deployments', () => checkDeployments(env, expected, platform.repo)));
   }
   results.push(...await guarded(platform.scope, 'environments', () => checkEnvironments(platform, expected)));
   results.push(...await guarded(platform.scope, 'rules on main', () => checkMainBranch(platform, expected)));

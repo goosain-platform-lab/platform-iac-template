@@ -1,0 +1,6 @@
+{
+  "name": "Platform security scanning",
+  "description": "CodeQL and dependency review on every pull request and every push to the default branch. Reports what the org's security gate requires before a pull request can merge.",
+  "iconName": "octicon shield-lock",
+  "categories": ["Code Scanning"]
+}

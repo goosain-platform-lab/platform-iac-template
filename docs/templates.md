@@ -1,13 +1,14 @@
 # Templates
 
-Three repositories give every new repository a good start. Their files live
+Four repositories give every new repository a good start and a safe way to deploy. Their files live
 in [`templates/`](../templates), are changed by pull request like everything
 else, and reach GitHub when an org owner publishes them.
 
 | Folder | Published to | What it gives |
 |---|---|---|
-| `templates/repository-template/` | `repository-template`, a template repository Terraform creates | CI that reports the `build-and-test` check, CODEOWNERS naming the lead developers, Dependabot for Actions, a `.gitignore` |
-| `templates/terraform-module-template/` | `terraform-module-template`, a template repository Terraform creates | Terraform CI (fmt, validate in the root, `examples/*` and `modules/*`, tflint, `terraform test`, Checkov) that reports `build-and-test`, CODEOWNERS naming the platform owners, Dependabot for Actions and Terraform, tflint config, a `.gitignore` |
+| `templates/repository-template/` | `repository-template`, a template repository Terraform creates | CI that reports the `build-and-test` check, the security workflow the security gate requires (CodeQL, `dependency-review`), CODEOWNERS naming the lead developers, Dependabot for Actions, a `.gitignore` |
+| `templates/terraform-module-template/` | `terraform-module-template`, a template repository Terraform creates | Terraform CI (fmt, validate in the root, `examples/*` and `modules/*`, tflint, `terraform test`) that reports `build-and-test`, the security workflow (CodeQL, Trivy, `dependency-review`), CODEOWNERS naming the platform owners, Dependabot for Actions and Terraform, tflint config, a `.gitignore` |
+| `templates/platform-workflows/` | `platform-workflows`, a tier-1 repository Terraform creates | The approved deployment pipelines ([ADR 0007](adr/0007-deployment-security-posture.md)): `deploy-azure-web-app.yml` with its security gate, main only, OIDC only, private runners. CI that keeps every deploy workflow inside that posture, CODEOWNERS naming the platform owners |
 | `templates/dotgithub/` | the org's `.github` repository | The default security policy, contributing guide, support page, issue forms, pull request template and starter workflow, for every repository without its own. **Switched off** until its two contacts are filled in |
 
 ## Why a script and not the pipeline
@@ -52,6 +53,7 @@ Text such as `{{ORGANIZATION}}` is filled in when publishing:
 |---|---|
 | `{{ORGANIZATION}}` | The environment's org, from `environments/<environment>.tfvars` |
 | `{{PLATFORM_REPOSITORY}}` | This repository, as `owner/name` |
+| `{{DEPLOY_RUNNER_GROUP}}`, `{{DEPLOY_ENVIRONMENTS}}` | The private runner group and the deployment environments. CI checks they match `deployment_runners` and `deployment_environments` |
 | Anything else, e.g. `{{CODE_OWNERS_TEAM}}` | Its value under `values` in [`templates/templates.json`](../templates/templates.json) |
 
 A placeholder without a value blocks publishing, so one can never reach GitHub.
@@ -113,7 +115,7 @@ permission (see [setup](setup.md#4-two-github-apps-reader-and-writer)).
 2. After merging, publish to the sandbox, merge its pull request, then publish
    to production.
 
-Don't edit `repository-template`, `terraform-module-template` or `.github` directly in GitHub: the next
+Don't edit `repository-template`, `terraform-module-template`, `platform-workflows` or `.github` directly in GitHub: the next
 publish proposes undoing it.
 
 ## When something is wrong

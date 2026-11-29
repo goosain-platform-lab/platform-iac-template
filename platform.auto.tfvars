@@ -37,6 +37,10 @@ actions_policy = {
   patterns_allowed = [
     "hashicorp/setup-terraform@*",
     "terraform-linters/setup-tflint@*",
+    # Used only by the approved deployment pipeline (platform-workflows).
+    # scripts/check-deploy-policy.sh fails CI if they appear anywhere else.
+    "azure/login@*",
+    "azure/webapps-deploy@*",
   ]
   sha_pinning_required             = true
   default_workflow_permissions     = "read"
@@ -165,6 +169,70 @@ tier_policies = {
   }
 }
 
+# --- Deployment security posture ---------------------------------------------
+# Four controls (docs/adr/0007-deployment-security-posture.md):
+#   1. security_gate            nothing with a new high or critical finding merges
+#   2. deployment_environments  every environment deploys from main only
+#   3. deployment_identity      OIDC only, and only from the approved pipeline
+#   4. deployment_runners       deployments run on private runners only
+# Moving app settings and secrets into Key Vault comes last, repository by
+# repository, because it needs code changes (terraform-azurerm-web-app
+# already reads its secrets as Key Vault references).
+
+security_gate = {
+  # Off until every managed repository reports code scanning on main: the
+  # code scanning rule holds a pull request whose base branch has no results
+  # yet. Merge the security workflow everywhere first, then switch this on in
+  # a one-line pull request (docs/setup.md, "Switching on the security gate").
+  enabled = false
+
+  # A pull request that introduces a high or critical security alert can't
+  # merge. Code quality alerts (not security) don't block.
+  security_alerts_threshold = "high_or_higher"
+  alerts_threshold          = "none"
+
+  # Every repository runs CodeQL, on its workflows at least. A repository adds
+  # the scanners its stack needs with code_scanning_tools (Terraform: Trivy).
+  code_scanning_tools = ["CodeQL"]
+
+  # Fails a pull request that adds a dependency with a known high or critical
+  # vulnerability. The job is in every template's security workflow.
+  required_status_checks = ["dependency-review"]
+}
+
+# The environments a repository may deploy to. Each accepts deployments from
+# main only, so everything that deploys has passed the security gate, and
+# repository admins can't skip its rules. A repository names the ones it uses
+# with environments = [...]; it needs a protected tier and the gate on.
+deployment_environments = {
+  nonprod  = {}
+  training = {}
+  prod     = { reviewer_teams = ["platform-owners"] }
+}
+
+# Azure trusts a deployment only from the approved pipeline: the OIDC subject
+# names the repository, its Environment and the reusable workflow that asked
+# for the token. Federated credentials are pinned to the subjects in the
+# deployments output. There are no deployment secrets to store or revoke.
+deployment_identity = {
+  oidc_subject_claims = ["repo", "context", "job_workflow_ref"]
+  approved_workflows  = ["platform-workflows/.github/workflows/deploy-azure-web-app.yml"]
+}
+
+# Deployments run on private runners only: a VNet-injected GitHub-hosted
+# runner in a group only the approved workflows can use. Off in this lab:
+# both orgs are on GitHub Free, which has no larger runners and no Azure
+# private networking. The Azure side is in ai-landing-zone-lab
+# (github_runner_network); docs/setup.md has the switch-on steps.
+deployment_runners = {
+  enabled         = false
+  runner_group    = "private-deploy-runners"
+  runner_name     = "private-deploy-ubuntu"
+  image_id        = "2306" # Ubuntu 24.04, GitHub-owned
+  size            = "2-core"
+  maximum_runners = 4
+}
+
 # --- Repositories ------------------------------------------------------------
 # New repositories start from a template (see templates/ and docs/templates.md):
 #   repository-template        applications: lead developers are the code owners
@@ -184,6 +252,9 @@ repositories = {
     }
     # Platform owners are the code owners and approve every change.
     team_access = { platform-owners = "maintain" }
+
+    # Terraform: Trivy scans the configuration, alongside CodeQL.
+    code_scanning_tools = ["Trivy"]
   }
 
   terraform-azurerm-ai-stt-batch = {
@@ -198,6 +269,9 @@ repositories = {
     }
     # Platform owners are the code owners and approve every change.
     team_access = { platform-owners = "maintain" }
+
+    # Terraform: Trivy scans the configuration, alongside CodeQL.
+    code_scanning_tools = ["Trivy"]
   }
 
   ai-landing-zone-lab = {
@@ -212,6 +286,9 @@ repositories = {
     }
     # Platform owners are the code owners and approve every change.
     team_access = { platform-owners = "maintain" }
+
+    # Terraform: Trivy scans the configuration, alongside CodeQL.
+    code_scanning_tools = ["Trivy"]
   }
 
   terraform-azurerm-aks = {
@@ -226,6 +303,9 @@ repositories = {
     }
     # Platform owners are the code owners and approve every change.
     team_access = { platform-owners = "maintain" }
+
+    # Terraform: Trivy scans the configuration, alongside CodeQL.
+    code_scanning_tools = ["Trivy"]
   }
 
   terraform-azurerm-web-app = {
@@ -240,6 +320,9 @@ repositories = {
     }
     # Platform owners are the code owners and approve every change.
     team_access = { platform-owners = "maintain" }
+
+    # Terraform: Trivy scans the configuration, alongside CodeQL.
+    code_scanning_tools = ["Trivy"]
   }
 
   repository-template = {
@@ -264,6 +347,27 @@ repositories = {
       contains-personal-data = "no"
       technical-owner        = "platform-owners"
     }
-    team_access = { platform-owners = "maintain" }
+    team_access         = { platform-owners = "maintain" }
+    code_scanning_tools = ["Trivy"]
+  }
+
+  # The approved deployment pipelines: the only workflows a cloud trusts and
+  # the private runners accept. Tier-1, and only platform owners can change
+  # them. Its files are published from templates/platform-workflows.
+  platform-workflows = {
+    description = "Approved deployment pipelines: the only reusable workflows allowed to deploy. Its files are published from templates/ in the platform repository; change them there"
+    topics      = ["platform", "github-actions", "reusable-workflows", "oidc"]
+    properties = {
+      criticality            = "tier-1"
+      data-classification    = "public"
+      contains-personal-data = "no"
+      technical-owner        = "platform-owners"
+    }
+    # Platform owners own it; everyone else can read and call it, not change it.
+    team_access = {
+      platform-owners = "maintain"
+      lead-developers = "read"
+      developers      = "read"
+    }
   }
 }

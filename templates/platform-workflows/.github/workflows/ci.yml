@@ -1,0 +1,85 @@
+# Checks for the approved pipelines. Keep the job name: tier-1 branch rules
+# require a passing check called build-and-test. Security scanning (CodeQL on
+# these workflows, dependency review) is in security.yml.
+#
+# Every pull request must keep each deploy-*.yml workflow inside the posture:
+#   - every job runs on the private deployment runners, never a shared runner
+#   - a job that signs in to Azure uses OIDC (id-token: write) from an
+#     Environment, and nothing in the file reads a secret
+#   - it refuses runs that aren't on main
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: build-and-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Every workflow parses, and every deploy workflow keeps the posture
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet "pyyaml==6.0.2"
+          python - <<'PY'
+          import glob, re, sys, yaml
+
+          problems = []
+          def problem(path, text):
+              problems.append(f"{path}: {text}")
+              print(f"::error file={path}::{text}")
+
+          for path in sorted(glob.glob(".github/workflows/*.y*ml")):
+              text = open(path, encoding="utf-8").read()
+              try:
+                  workflow = yaml.safe_load(text)
+              except yaml.YAMLError as error:
+                  problem(path, f"is not valid YAML: {error}")
+                  continue
+              if not isinstance(workflow, dict) or not isinstance(workflow.get("jobs"), dict):
+                  problem(path, "has no jobs")
+                  continue
+              if not re.match(r".*/deploy-[a-z0-9-]+\.ya?ml$", path):
+                  continue
+
+              if re.search(r"\$\{\{\s*secrets\.", text):
+                  problem(path, "reads a secret: deployments sign in with OIDC only")
+              if "refs/heads/main" not in text:
+                  problem(path, "doesn't refuse runs that aren't on main")
+              for name, job in workflow["jobs"].items():
+                  runs_on = job.get("runs-on")
+                  if not (isinstance(runs_on, dict) and runs_on.get("group")):
+                      problem(path, f"job {name} must run on the private deployment runner group, not {runs_on!r}")
+                  steps = job.get("steps") or []
+                  if any(str(step.get("uses", "")).startswith("azure/login@") for step in steps):
+                      permissions = job.get("permissions") or {}
+                      if permissions.get("id-token") != "write":
+                          problem(path, f"job {name} signs in to Azure without id-token: write (OIDC)")
+                      if not job.get("environment"):
+                          problem(path, f"job {name} signs in to Azure outside an Environment")
+                      if any(key in (step.get("with") or {}) for step in steps for key in ("creds", "client-secret", "publish-profile")):
+                          problem(path, f"job {name} passes a stored credential")
+
+          if problems:
+              sys.exit(f"{len(problems)} problem(s) found.")
+          print("OK: every workflow parses, and the deploy workflows keep the posture.")
+          PY

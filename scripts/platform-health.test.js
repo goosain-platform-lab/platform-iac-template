@@ -62,6 +62,20 @@ function orgRoutes(org) {
       { repository_name: 'demo-api', properties: [{ property_name: 'criticality', value: 'tier-3' }] },
       { repository_name: 'demo-web', properties: [{ property_name: 'criticality', value: 'tier-3' }] },
     ],
+    'GET /orgs/{org}/actions/secrets': [],
+    'GET /repos/{owner}/{repo}/actions/secrets': [],
+    'GET /repos/{owner}/{repo}/environments': [],
+  };
+}
+
+// A repository that deploys the way the platform builds it: main only, no
+// admin bypass, no stored credentials.
+const MAIN_ONLY = { protected_branches: false, custom_branch_policies: true };
+function deployingRoutes(environmentsFor) {
+  return {
+    'GET /repos/{owner}/{repo}/environments': (params) => environmentsFor[params.repo] || [],
+    'GET /repos/{owner}/{repo}/environments/{environment_name}/deployment-branch-policies': [{ name: 'main', type: 'branch' }],
+    'GET /repos/{owner}/{repo}/environments/{environment_name}/secrets': [],
   };
 }
 
@@ -180,6 +194,100 @@ test('a check the token cannot read is Unknown, never a pass', async () => {
   const item = find(results, 'prod', 'every repository has a criticality');
   assert.equal(item.status, 'unknown');
   assert.match(item.detail, /HTTP 403/);
+});
+
+test('environments that deploy from main only, with no admin bypass, pass', async () => {
+  const results = await health.runChecks(setup({
+    prod: deployingRoutes({
+      'demo-api': [
+        { name: 'nonprod', deployment_branch_policy: MAIN_ONLY, can_admins_bypass: false },
+        { name: 'prod', deployment_branch_policy: MAIN_ONLY, can_admins_bypass: false },
+      ],
+    }),
+  }));
+  const item = find(results, 'prod', 'every environment deploys from main only');
+  assert.equal(item.status, 'pass');
+  assert.equal(item.detail, '2 environment(s) in 1 repository(ies)');
+  assert.equal(find(results, 'sandbox', 'every environment deploys from main only').detail, 'no repository deploys yet');
+});
+
+test('an environment that deploys from another branch, or lets admins bypass, fails', async () => {
+  const results = await health.runChecks(setup({
+    prod: {
+      ...deployingRoutes({
+        'demo-api': [
+          { name: 'prod', deployment_branch_policy: MAIN_ONLY, can_admins_bypass: false },
+          { name: 'nonprod', deployment_branch_policy: { protected_branches: true, custom_branch_policies: false }, can_admins_bypass: true },
+        ],
+      }),
+      'GET /repos/{owner}/{repo}/environments/{environment_name}/deployment-branch-policies': [{ name: 'main', type: 'branch' }, { name: 'v*', type: 'tag' }],
+    },
+  }));
+  const item = find(results, 'prod', 'every environment deploys from main only');
+  assert.equal(item.status, 'fail');
+  assert.match(item.detail, /demo-api\/prod deploys from main, tag v\*/);
+  assert.match(item.detail, /demo-api\/nonprod deploys from any protected branch/);
+  assert.match(item.detail, /demo-api\/nonprod lets admins bypass its rules/);
+  assert.doesNotMatch(item.detail, /demo-api\/prod lets admins/);
+});
+
+test('a stored deployment credential fails wherever it is, and other secrets do not', async () => {
+  const results = await health.runChecks(setup({
+    prod: {
+      ...deployingRoutes({ 'demo-api': [{ name: 'prod', deployment_branch_policy: MAIN_ONLY, can_admins_bypass: false }] }),
+      'GET /orgs/{org}/actions/secrets': [{ name: 'AZURE_CREDENTIALS' }, { name: 'NPM_TOKEN' }],
+      'GET /repos/{owner}/{repo}/actions/secrets': (params) => (params.repo === 'demo-web' ? [{ name: 'AZUREAPPSERVICE_PUBLISHPROFILE_1A2B' }] : []),
+      'GET /repos/{owner}/{repo}/environments/{environment_name}/secrets': [{ name: 'ARM_CLIENT_SECRET' }, { name: 'SMTP_HOST' }],
+    },
+  }));
+  const item = find(results, 'prod', 'no stored deployment credentials');
+  assert.equal(item.status, 'fail');
+  assert.match(item.detail, /org secret AZURE_CREDENTIALS/);
+  assert.match(item.detail, /demo-web: secret AZUREAPPSERVICE_PUBLISHPROFILE_1A2B/);
+  assert.match(item.detail, /demo-api\/prod: secret ARM_CLIENT_SECRET/);
+  assert.doesNotMatch(item.detail, /NPM_TOKEN|SMTP_HOST/);
+  assert.match(item.detail, /OIDC only/);
+  assert.equal(find(results, 'sandbox', 'no stored deployment credentials').status, 'pass');
+});
+
+test("the platform repository's own environments are left to their own check", async () => {
+  const results = await health.runChecks(setup({
+    prod: deployingRoutes({ 'platform-iac-template': [{ name: 'prod', deployment_branch_policy: MAIN_ONLY, can_admins_bypass: true }] }),
+  }));
+  assert.equal(find(results, 'prod', 'every environment deploys from main only').status, 'pass');
+});
+
+test('secrets the reader cannot list are Unknown, never a pass', async () => {
+  const results = await health.runChecks(setup({ sandbox: { 'GET /orgs/{org}/actions/secrets': httpError(403) } }));
+  const item = find(results, 'sandbox', 'deployments');
+  assert.equal(item.status, 'unknown');
+  assert.match(item.detail, /HTTP 403/);
+});
+
+test('once switched on, the private runner group must take approved workflows only, on the private network', async () => {
+  const withRunners = structuredClone(expected);
+  withRunners.deployments.runnerGroup = 'private-deploy-runners';
+  const group = { name: 'private-deploy-runners', restricted_to_workflows: true, network_configuration_id: 'nc-1' };
+  let results = await health.runChecks({
+    ...setup({
+      sandbox: { 'GET /orgs/{org}/actions/runner-groups': [group] },
+      prod: { 'GET /orgs/{org}/actions/runner-groups': [{ ...group, network_configuration_id: null }] },
+    }),
+    expected: withRunners,
+  });
+  assert.equal(find(results, 'sandbox', 'runner group private-deploy-runners').status, 'pass');
+  assert.match(find(results, 'prod', 'runner group private-deploy-runners').detail, /Not joined to the Azure network/);
+
+  results = await health.runChecks({
+    ...setup({
+      sandbox: { 'GET /orgs/{org}/actions/runner-groups': [{ ...group, restricted_to_workflows: false }] },
+      prod: { 'GET /orgs/{org}/actions/runner-groups': [] },
+    }),
+    expected: withRunners,
+  });
+  assert.match(find(results, 'sandbox', 'runner group private-deploy-runners').detail, /Any workflow can use it/);
+  assert.match(find(results, 'prod', 'runner group private-deploy-runners').detail, /^Missing/);
+  assert.equal(find(await health.runChecks(setup()), 'prod', 'runner group private-deploy-runners'), undefined, 'switched off: no runner group result at all');
 });
 
 test('an unprotected prod environment fails', async () => {
