@@ -27,8 +27,14 @@ function result(scope, check, status, detail) {
   return { scope, check, status, detail };
 }
 
+// GitHub names the App permission an endpoint needs in this response header,
+// so a 403 says exactly what to add to the App.
 function explain(error) {
-  if (error && error.status === 403) return 'GitHub refused (HTTP 403): the token lacks a permission this check needs.';
+  if (error && error.status === 403) {
+    const headers = (error.response && error.response.headers) || {};
+    const wanted = headers['x-accepted-github-permissions'];
+    return `GitHub refused (HTTP 403): the token lacks a permission this check needs${wanted ? ` (GitHub asks for ${wanted})` : ''}.`;
+  }
   if (error && error.status === 404) return 'Not found (HTTP 404): not visible to this token, or not offered on this plan.';
   return `Could not be read: ${error && error.message ? error.message : error}`;
 }
@@ -158,20 +164,44 @@ async function checkDeployments(env, expected, platformRepository) {
   const repositories = (await env.client.paginate('GET /orgs/{org}/repos', { org: env.org, type: 'all', per_page: 100 }))
     .filter((repo) => !repo.archived && repo.name !== skip);
 
+  // Every read is tried, so one run names every permission the reader lacks:
+  // a refused read is recorded with the permission GitHub asks for, and
+  // leaves its check Unknown, never a pass.
+  const refused = new Map();
+  async function list(what, route, params) {
+    try {
+      return await env.client.paginate(route, params);
+    } catch (error) {
+      if (!error || error.status !== 403) throw error;
+      const headers = (error.response && error.response.headers) || {};
+      if (!refused.has(what)) refused.set(what, headers['x-accepted-github-permissions'] || 'a permission GitHub did not name');
+      return null;
+    }
+  }
+
   const branchProblems = [];
   const stored = [];
+  let branchesComplete = true;
+  let secretsComplete = true;
   let environmentCount = 0;
   const deploying = new Set();
 
-  const orgSecrets = await env.client.paginate('GET /orgs/{org}/actions/secrets', { org: env.org, per_page: 100 });
-  stored.push(...orgSecrets.filter((secret) => isCredential(secret.name)).map((secret) => `org secret ${secret.name}`));
+  const orgSecrets = await list('org secrets', 'GET /orgs/{org}/actions/secrets', { org: env.org, per_page: 100 });
+  if (orgSecrets === null) secretsComplete = false;
+  else stored.push(...orgSecrets.filter((secret) => isCredential(secret.name)).map((secret) => `org secret ${secret.name}`));
 
   for (const repo of repositories) {
     const params = { owner: env.org, repo: repo.name };
-    const secrets = await env.client.paginate('GET /repos/{owner}/{repo}/actions/secrets', { ...params, per_page: 100 });
-    stored.push(...secrets.filter((secret) => isCredential(secret.name)).map((secret) => `${repo.name}: secret ${secret.name}`));
+    const secrets = await list('repository secrets', 'GET /repos/{owner}/{repo}/actions/secrets', { ...params, per_page: 100 });
+    if (secrets === null) secretsComplete = false;
+    else stored.push(...secrets.filter((secret) => isCredential(secret.name)).map((secret) => `${repo.name}: secret ${secret.name}`));
 
-    const environments = await env.client.paginate('GET /repos/{owner}/{repo}/environments', { ...params, per_page: 100 });
+    const environments = await list('environments', 'GET /repos/{owner}/{repo}/environments', { ...params, per_page: 100 });
+    if (environments === null) {
+      branchesComplete = false;
+      secretsComplete = false;
+      continue;
+    }
     for (const environment of environments) {
       environmentCount += 1;
       deploying.add(repo.name);
@@ -180,31 +210,41 @@ async function checkDeployments(env, expected, platformRepository) {
       if (!policy || !policy.custom_branch_policies) {
         branchProblems.push(`${where} deploys from ${policy && policy.protected_branches ? 'any protected branch' : 'any branch'}`);
       } else {
-        const branches = await env.client.paginate('GET /repos/{owner}/{repo}/environments/{environment_name}/deployment-branch-policies', {
+        const branches = await list('deployment branch policies', 'GET /repos/{owner}/{repo}/environments/{environment_name}/deployment-branch-policies', {
           ...params, environment_name: environment.name, per_page: 100,
         });
-        const names = branches.map((item) => (item.type === 'tag' ? `tag ${item.name}` : item.name)).sort();
-        if (names.join(',') !== want.branch) branchProblems.push(`${where} deploys from ${names.join(', ') || 'no branch'}`);
+        if (branches === null) {
+          branchesComplete = false;
+        } else {
+          const names = branches.map((item) => (item.type === 'tag' ? `tag ${item.name}` : item.name)).sort();
+          if (names.join(',') !== want.branch) branchProblems.push(`${where} deploys from ${names.join(', ') || 'no branch'}`);
+        }
       }
       if (environment.can_admins_bypass !== false) branchProblems.push(`${where} lets admins bypass its rules`);
 
-      const environmentSecrets = await env.client.paginate('GET /repos/{owner}/{repo}/environments/{environment_name}/secrets', {
+      const environmentSecrets = await list('environment secrets', 'GET /repos/{owner}/{repo}/environments/{environment_name}/secrets', {
         ...params, environment_name: environment.name, per_page: 100,
       });
-      stored.push(...environmentSecrets.filter((secret) => isCredential(secret.name)).map((secret) => `${where}: secret ${secret.name}`));
+      if (environmentSecrets === null) secretsComplete = false;
+      else stored.push(...environmentSecrets.filter((secret) => isCredential(secret.name)).map((secret) => `${where}: secret ${secret.name}`));
     }
   }
 
+  const unreadable = () => `Could not read everything: GitHub refused (HTTP 403) ${[...refused].map(([what, permission]) => `${what} (asks for ${permission})`).join(', ')}. Give the reader App those permissions (docs/setup.md, step 4).`;
   const results = [];
   const branchCheck = `every environment deploys from ${want.branch} only`;
   if (branchProblems.length > 0) {
     results.push(result(env.scope, branchCheck, 'fail', `${branchProblems.join('; ')}. Give the repository its environments in platform.auto.tfvars, so Terraform enforces the policy, or delete the environment.`));
+  } else if (!branchesComplete) {
+    results.push(result(env.scope, branchCheck, 'unknown', unreadable()));
   } else {
     results.push(result(env.scope, branchCheck, 'pass', environmentCount === 0 ? 'no repository deploys yet' : `${environmentCount} environment(s) in ${deploying.size} repository(ies)`));
   }
   const secretCheck = 'no stored deployment credentials';
   if (stored.length > 0) {
     results.push(result(env.scope, secretCheck, 'fail', `${stored.join('; ')}. Deployments sign in with OIDC only: delete the secret and revoke the credential in Azure.`));
+  } else if (!secretsComplete) {
+    results.push(result(env.scope, secretCheck, 'unknown', unreadable()));
   } else {
     results.push(result(env.scope, secretCheck, 'pass', `none in the org or its ${repositories.length} repositories`));
   }
@@ -213,10 +253,12 @@ async function checkDeployments(env, expected, platformRepository) {
   // the approved workflows only, and be joined to the Azure network (the one
   // step the Terraform provider can't do).
   if (want.runnerGroup) {
-    const groups = await env.client.paginate('GET /orgs/{org}/actions/runner-groups', { org: env.org, per_page: 100 });
-    const group = groups.find((item) => item.name === want.runnerGroup);
     const runnerCheck = `runner group ${want.runnerGroup}`;
-    if (!group) {
+    const groups = await list('runner groups', 'GET /orgs/{org}/actions/runner-groups', { org: env.org, per_page: 100 });
+    const group = groups && groups.find((item) => item.name === want.runnerGroup);
+    if (groups === null) {
+      results.push(result(env.scope, runnerCheck, 'unknown', unreadable()));
+    } else if (!group) {
       results.push(result(env.scope, runnerCheck, 'fail', 'Missing. Switch deployment_runners on in platform.auto.tfvars and apply.'));
     } else if (!group.restricted_to_workflows) {
       results.push(result(env.scope, runnerCheck, 'fail', 'Any workflow can use it. Terraform restricts it to the approved workflows: run terraform-apply.'));

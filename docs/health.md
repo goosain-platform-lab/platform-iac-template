@@ -69,6 +69,6 @@ report, passes included.
 | An App is not installed, or only on selected repositories | Install it on that org with **All repositories** |
 | A repository has no `criticality` | Add it to `platform.auto.tfvars` with its properties, or archive it if nobody needs it |
 | An environment or the rules on `main` are wrong | Re-run `scripts/Initialize-ControlRepo.ps1` with `-Apply`: it puts them back |
-| Unknown, HTTP 403 | The reader App lacks a permission the check needs. Compare it with [setup](setup.md#4-two-github-apps-reader-and-writer) |
+| Unknown, HTTP 403 | The reader App lacks a permission the check needs; the detail names it when GitHub does (for example `secrets=read`). Compare it with [setup](setup.md#4-two-github-apps-reader-and-writer) |
 | An environment deploys from another branch | Give the repository its `environments` in `platform.auto.tfvars`, so Terraform owns them, or delete the environment |
 | A stored deployment credential | Delete the secret and revoke the credential in Azure (the app registration's client secret, or reset the publish profile). Deploy with the approved pipeline instead |
