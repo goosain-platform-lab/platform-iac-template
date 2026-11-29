@@ -257,11 +257,30 @@ test("the platform repository's own environments are left to their own check", a
   assert.equal(find(results, 'prod', 'every environment deploys from main only').status, 'pass');
 });
 
-test('secrets the reader cannot list are Unknown, never a pass', async () => {
-  const results = await health.runChecks(setup({ sandbox: { 'GET /orgs/{org}/actions/secrets': httpError(403) } }));
-  const item = find(results, 'sandbox', 'deployments');
+test('secrets the reader cannot list are Unknown, never a pass, and every refused permission is named in one run', async () => {
+  const refused = (permission) => {
+    const error = httpError(403);
+    error.response = { headers: { 'x-accepted-github-permissions': permission } };
+    return error;
+  };
+  const results = await health.runChecks(setup({
+    sandbox: {
+      'GET /orgs/{org}/actions/secrets': refused('organization_secrets=read'),
+      'GET /repos/{owner}/{repo}/actions/secrets': refused('secrets=read'),
+    },
+  }));
+  const item = find(results, 'sandbox', 'no stored deployment credentials');
   assert.equal(item.status, 'unknown');
-  assert.match(item.detail, /HTTP 403/);
+  assert.match(item.detail, /org secrets \(asks for organization_secrets=read\)/);
+  assert.match(item.detail, /repository secrets \(asks for secrets=read\)/);
+  assert.equal(find(results, 'sandbox', 'every environment deploys from main only').status, 'pass', 'environments could still be read');
+});
+
+test('environments the reader cannot list leave both checks Unknown', async () => {
+  const results = await health.runChecks(setup({ prod: { 'GET /repos/{owner}/{repo}/environments': httpError(403) } }));
+  assert.equal(find(results, 'prod', 'every environment deploys from main only').status, 'unknown');
+  assert.equal(find(results, 'prod', 'no stored deployment credentials').status, 'unknown');
+  assert.match(find(results, 'prod', 'no stored deployment credentials').detail, /environments \(asks for a permission GitHub did not name\)/);
 });
 
 test('once switched on, the private runner group must take approved workflows only, on the private network', async () => {
@@ -292,9 +311,9 @@ test('once switched on, the private runner group must take approved workflows on
 
 test('a 403 names the permission GitHub asks for, when GitHub says', async () => {
   const refused = httpError(403);
-  refused.response = { headers: { 'x-accepted-github-permissions': 'secrets=read' } };
-  const results = await health.runChecks(setup({ prod: { 'GET /repos/{owner}/{repo}/actions/secrets': refused } }));
-  assert.match(find(results, 'prod', 'deployments').detail, /HTTP 403.*GitHub asks for secrets=read/);
+  refused.response = { headers: { 'x-accepted-github-permissions': 'organization_custom_properties=read' } };
+  const results = await health.runChecks(setup({ prod: { 'GET /orgs/{org}/properties/values': refused } }));
+  assert.match(find(results, 'prod', 'every repository has a criticality').detail, /HTTP 403.*GitHub asks for organization_custom_properties=read/);
 });
 
 test('an unprotected prod environment fails', async () => {
