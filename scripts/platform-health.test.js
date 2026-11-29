@@ -290,6 +290,13 @@ test('once switched on, the private runner group must take approved workflows on
   assert.equal(find(await health.runChecks(setup()), 'prod', 'runner group private-deploy-runners'), undefined, 'switched off: no runner group result at all');
 });
 
+test('a 403 names the permission GitHub asks for, when GitHub says', async () => {
+  const refused = httpError(403);
+  refused.response = { headers: { 'x-accepted-github-permissions': 'secrets=read' } };
+  const results = await health.runChecks(setup({ prod: { 'GET /repos/{owner}/{repo}/actions/secrets': refused } }));
+  assert.match(find(results, 'prod', 'deployments').detail, /HTTP 403.*GitHub asks for secrets=read/);
+});
+
 test('an unprotected prod environment fails', async () => {
   const environments = platformRoutes()['GET /repos/{owner}/{repo}/environments'];
   environments[1].protection_rules = [];

@@ -27,8 +27,14 @@ function result(scope, check, status, detail) {
   return { scope, check, status, detail };
 }
 
+// GitHub names the App permission an endpoint needs in this response header,
+// so a 403 says exactly what to add to the App.
 function explain(error) {
-  if (error && error.status === 403) return 'GitHub refused (HTTP 403): the token lacks a permission this check needs.';
+  if (error && error.status === 403) {
+    const headers = (error.response && error.response.headers) || {};
+    const wanted = headers['x-accepted-github-permissions'];
+    return `GitHub refused (HTTP 403): the token lacks a permission this check needs${wanted ? ` (GitHub asks for ${wanted})` : ''}.`;
+  }
   if (error && error.status === 404) return 'Not found (HTTP 404): not visible to this token, or not offered on this plan.';
   return `Could not be read: ${error && error.message ? error.message : error}`;
 }
