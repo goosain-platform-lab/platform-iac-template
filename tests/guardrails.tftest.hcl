@@ -28,6 +28,10 @@ variables {
   # The runs below bring their own repositories, so the approved pipeline's
   # repository isn't there: runs that test deployments name it themselves.
   deployment_identity = { approved_workflows = [] }
+
+  # The tier runs test the tier policies on their own. The security gate's
+  # runs below switch it on themselves.
+  security_gate = { enabled = false }
 }
 
 # --- Repositories and access ---------------------------------------------------

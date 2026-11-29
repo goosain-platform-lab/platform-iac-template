@@ -90,9 +90,9 @@
     ],
     "mainBranch": {
       "branch": "main",
-      "rules": ["deletion", "non_fast_forward", "pull_request", "required_status_checks"],
+      "rules": ["deletion", "non_fast_forward", "pull_request", "required_status_checks", "code_scanning"],
       "codeOwnerReview": true,
-      "checks": ["checks", "plan (sandbox)", "plan (prod)"]
+      "checks": ["checks", "plan (sandbox)", "plan (prod)", "dependency-review"]
     },
     "workflows": [
       { "file": "terraform-apply.yml", "branch": "main", "waitingHours": 24 },

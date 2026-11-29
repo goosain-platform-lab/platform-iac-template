@@ -180,11 +180,9 @@ tier_policies = {
 # already reads its secrets as Key Vault references).
 
 security_gate = {
-  # Off until every managed repository reports code scanning on main: the
-  # code scanning rule holds a pull request whose base branch has no results
-  # yet. Merge the security workflow everywhere first, then switch this on in
-  # a one-line pull request (docs/setup.md, "Switching on the security gate").
-  enabled = false
+  # On: every managed repository reports code scanning on main (docs/setup.md,
+  # "Deployment security posture", step 5).
+  enabled = true
 
   # A pull request that introduces a high or critical security alert can't
   # merge. Code quality alerts (not security) don't block.
