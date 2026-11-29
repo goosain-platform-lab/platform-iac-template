@@ -95,7 +95,8 @@ function platformRoutes() {
       { type: 'deletion' },
       { type: 'non_fast_forward' },
       { type: 'pull_request', parameters: { require_code_owner_review: true } },
-      { type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'checks' }, { context: 'plan (sandbox)' }, { context: 'plan (prod)' }] } },
+      { type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'checks' }, { context: 'dependency-review' }, { context: 'plan (sandbox)' }, { context: 'plan (prod)' }] } },
+      { type: 'code_scanning', parameters: { code_scanning_tools: [{ tool: 'CodeQL', security_alerts_threshold: 'high_or_higher', alerts_threshold: 'none' }, { tool: 'Trivy', security_alerts_threshold: 'high_or_higher', alerts_threshold: 'none' }] } },
     ],
     'GET /repos/{owner}/{repo}/codeowners/errors': { errors: [] },
     'GET /repos/{owner}/{repo}/actions/workflows/{workflow_id}/runs': {
