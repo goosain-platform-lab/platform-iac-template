@@ -248,10 +248,18 @@ repository can satisfy it.
      `checks`.
    - After merging, gate this repository too:
      `.\scripts\Initialize-ControlRepo.ps1 <same parameters as step 5> -SecurityGate -Apply`.
-6. **Prove it.** In a sandbox repository, open a pull request that adds a
-   workflow step running `echo "${{ github.event.pull_request.title }}"` (a
-   script injection CodeQL rates high or above). The merge box says code
-   scanning found a problem and the merge is blocked. Close it unmerged.
+6. **Prove it.** In a sandbox repository, open a draft pull request with two
+   deliberate critical findings, then close it unmerged and delete its branch:
+   - a workflow on `pull_request_target` that checks out
+     `${{ github.event.pull_request.head.sha }}` and runs `npm ci` (CodeQL:
+     "Checkout of untrusted code in a privileged context", critical). The
+     workflow can't run from the branch: that event only runs workflows from `main`;
+   - an `azurerm_network_security_rule` allowing port 22 inbound from `*`
+     (Trivy: critical).
+
+   The merge box says code scanning found problems and the merge is blocked.
+   (A plain `${{ github.event.issue.title }}` in a `run:` step wasn't flagged
+   when tested, so don't rely on it as the example.)
 
 ### A repository that deploys
 
@@ -300,6 +308,7 @@ larger runners aren't on Free), and an Azure region GitHub supports for it.
 
 | Message | Meaning and fix |
 |---|---|
+| Health check: Unknown, "GitHub refused (HTTP 403) ... (asks for secrets=read)" | The reader App lacks that permission. GitHub names it; add it (step 4) and accept the update in each org |
 | `Failed to create token for "<org>"` / Not Found | The App isn't installed on that org. Install it (step 4.3). |
 | `Resource not accessible by integration` (403) | The App lacks a permission. Compare with the table in step 4, and check that each org accepted the last permission update (Settings > GitHub Apps). The health check names the missing permission. |
 | `Terraform failed to find workspace` | Bootstrap step 1 wasn't applied, or `TF_CLOUD_ORGANIZATION` is wrong. |
